@@ -1,6 +1,8 @@
 """`Api.resultado_*` y el disparo automático al terminar un run. Sin red ni hilos reales."""
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 import app_webview as aw
@@ -12,6 +14,9 @@ from atom_core.google_auth import AuthError
 def sin_cliente_oauth(monkeypatch):
     from atom_core import cloud_config
     monkeypatch.setattr(cloud_config, "load_client", lambda base_dir=None: None)
+
+
+_HiloReal = threading.Thread  # el original, antes de que la fixture `api` lo sustituya
 
 
 class _HiloInmediato:
@@ -452,7 +457,7 @@ def test_inspeccionar_destino_start_corre_en_hilo_y_empuja_con_token(api, monkey
     import threading
     llamadas = []
 
-    def lento(destino, inspeccion_id):
+    def lento(destino, inspeccion_id, **_kw):
         llamadas.append((destino, inspeccion_id))
         return {"ok": True, "existe": False, "n_objetos": 0, "bytes": 0, "sobrescribe": []}
 
@@ -471,7 +476,7 @@ def test_inspeccionar_destino_start_corre_en_hilo_y_empuja_con_token(api, monkey
 def test_inspeccionar_destino_start_error_llega_visible_y_sin_token_se_rechaza(api, monkeypatch, tmp_path):
     import threading
 
-    def roto(destino, inspeccion_id):
+    def roto(destino, inspeccion_id, **_kw):
         raise RuntimeError("bucket caído")
 
     monkeypatch.setattr(api, "resultado_inspeccionar_destino", roto)
@@ -505,7 +510,7 @@ def test_inspeccionar_destino_start_esta_en_la_allowlist_del_modo_server():
 def test_inspeccionar_destino_start_hilo_con_token_viejo_no_consulta_ni_empuja(api, monkeypatch, tmp_path):
     llamadas = []
     monkeypatch.setattr(api, "resultado_inspeccionar_destino",
-                        lambda d, i: llamadas.append(d) or {"ok": True})
+                        lambda d, i, **_kw: llamadas.append(d) or {"ok": True})
     captura = []
 
     class _HiloDiferido:
@@ -526,7 +531,7 @@ def test_inspeccionar_destino_start_hilo_con_token_viejo_no_consulta_ni_empuja(a
 
 def test_inspeccionar_destino_start_push_con_excepcion_no_rompe_el_hilo(api, monkeypatch, tmp_path, caplog):
     import logging
-    monkeypatch.setattr(api, "resultado_inspeccionar_destino", lambda d, i: {"ok": True})
+    monkeypatch.setattr(api, "resultado_inspeccionar_destino", lambda d, i, **_kw: {"ok": True})
 
     def roto(detail):
         raise RuntimeError("sink caído")
@@ -535,6 +540,82 @@ def test_inspeccionar_destino_start_push_con_excepcion_no_rompe_el_hilo(api, mon
     with caplog.at_level(logging.ERROR):
         assert api.resultado_inspeccionar_destino_start(str(tmp_path), 7, "t9") == {"started": True}
     assert any("no se pudo empujar" in m for m in caplog.messages)
+
+
+def _esperar(cond, seg=3):
+    for _ in range(int(seg / 0.01)):
+        if cond():
+            return True
+        threading.Event().wait(0.01)
+    return False
+
+
+def test_inspeccionar_destino_start_peticion_igual_se_adjunta_a_la_en_curso(api, monkeypatch, tmp_path):
+    monkeypatch.setattr(aw.threading, "Thread", _HiloReal)
+    llamadas, suelta, arrancada = [], threading.Event(), threading.Event()
+
+    def lenta(destino, inspeccion_id, **_kw):
+        llamadas.append(destino)
+        arrancada.set()
+        assert suelta.wait(5)
+        return {"ok": True, "n_objetos": 3}
+
+    monkeypatch.setattr(api, "resultado_inspeccionar_destino", lenta)
+    assert api.resultado_inspeccionar_destino_start(str(tmp_path), 7, "a") == {"started": True}
+    assert arrancada.wait(5)
+    r2 = api.resultado_inspeccionar_destino_start(str(tmp_path), 7, "b")
+    assert r2 == {"started": True, "adjuntada": True}
+    suelta.set()
+    assert _esperar(lambda: api.eventos)
+    assert llamadas == [str(tmp_path)]                       # un solo recorrido
+    assert [(e["kind"], e["token"]) for e in api.eventos] == [("destino", "b")]  # el último token recibe
+    assert _esperar(lambda: not api._destino_en_curso)       # limpiado en finally
+    # Nada se guarda: otra petición igual después lanza una inspección nueva.
+    api.eventos.clear()
+    api.resultado_inspeccionar_destino_start(str(tmp_path), 7, "c")
+    assert _esperar(lambda: api.eventos) and len(llamadas) == 2
+
+
+def test_inspeccionar_destino_start_otra_seleccion_corta_la_anterior_sin_empujar(api, monkeypatch, tmp_path):
+    monkeypatch.setattr(aw.threading, "Thread", _HiloReal)
+    otra = tmp_path / "otra"
+    otra.mkdir()
+    suelta, arrancada, paradas = threading.Event(), threading.Event(), []
+
+    def lenta(destino, inspeccion_id, *, should_stop=None, **_kw):
+        if destino == str(tmp_path):
+            arrancada.set()
+            assert suelta.wait(5)
+            paradas.append(should_stop())
+            return {"ok": False, "cancelada": True, "error": "cancelada"}
+        return {"ok": True, "n_objetos": 1}
+
+    monkeypatch.setattr(api, "resultado_inspeccionar_destino", lenta)
+    api.resultado_inspeccionar_destino_start(str(tmp_path), 7, "a")
+    assert arrancada.wait(5)
+    api.resultado_inspeccionar_destino_start(str(otra), 7, "b")
+    suelta.set()
+    assert _esperar(lambda: any(e.get("kind") == "destino" for e in api.eventos) and paradas)
+    assert paradas == [True]
+    assert [(e["kind"], e["token"]) for e in api.eventos if e["kind"] == "destino"] == [("destino", "b")]
+    assert _esperar(lambda: not api._destino_en_curso)
+
+
+def test_inspeccionar_destino_start_empuja_destino_progreso_con_throttle(api, monkeypatch, tmp_path):
+    def con_progreso(destino, inspeccion_id, *, on_progreso=None, **_kw):
+        for n in range(1, 1001):                     # ráfaga: el throttle de 500 ms deja pasar solo el primero
+            on_progreso("drive", n, None)
+        on_progreso("bucket", 1000, None)
+        on_progreso("comparando", 0, 1000)
+        return {"ok": True}
+
+    monkeypatch.setattr(api, "resultado_inspeccionar_destino", con_progreso)
+    api.resultado_inspeccionar_destino_start(str(tmp_path), 7, "t1")
+    assert _esperar(lambda: any(e["kind"] == "destino" for e in api.eventos))
+    prog = [e for e in api.eventos if e["kind"] == "destino_progreso"]
+    assert [(e["fase"], e["n"]) for e in prog] == [("drive", 1), ("bucket", 1000), ("comparando", 0)]
+    assert all(e["token"] == "t1" and isinstance(e["t_s"], float) for e in prog)
+    assert "total" not in prog[0] and prog[2]["total"] == 1000
 
 
 def test_iniciar_del_run_resultado_lleva_items_y_bytes_total(api, monkeypatch, tmp_path):

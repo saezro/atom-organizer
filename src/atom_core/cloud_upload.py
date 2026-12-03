@@ -236,25 +236,41 @@ def build_plan(root: Path, prefix: str = "", *,
     prefix = prefix.strip("/")
 
     items: list[UploadItem] = []
-    for path in sorted(root.rglob("*")):
-        if should_stop is not None and should_stop():
-            break
-        if not path.is_file():
-            continue
-        # El manifiesto del organizado vive dentro del destino (memoria para
-        # organizar por cachitos) pero nunca se entrega.
-        if ".organizado" in path.relative_to(root).parts:
-            continue
-        if path.name.lower() in IGNORED_NAMES:
-            continue
-        if allowed and path.suffix.lower() not in allowed:
-            continue
-        rel = path.relative_to(root).as_posix()
-        remote = f"{prefix}/{rel}" if prefix else rel
-        items.append(UploadItem(local=path, remote=remote,
-                                size=path.stat().st_size))
-        if on_progress is not None and len(items) % 250 == 0:
-            on_progress(len(items))
+    # Recorrido iterativo con `os.scandir`: `DirEntry.is_file/stat` evitan una llamada
+    # al sistema por fichero (en una carpeta de Drive montada es lo que más tarda) y se
+    # poda `.organizado` sin entrar. Como `rglob`, no se desciende por enlaces a carpetas
+    # y un error al leer una carpeta SE PROPAGA (nunca un plan parcial en silencio).
+    # El orden final es el de siempre (ordenar por `Path`): la subida real lo usa.
+    pendientes = [root]
+    parar = False
+    while pendientes and not parar:
+        carpeta = pendientes.pop()
+        with os.scandir(carpeta) as it:
+            for entry in it:
+                if should_stop is not None and should_stop():
+                    parar = True
+                    break
+                name = entry.name
+                if entry.is_dir(follow_symlinks=False):
+                    if name != ".organizado":
+                        pendientes.append(carpeta / name)
+                    continue
+                if not entry.is_file():
+                    continue
+                if name == ".organizado":
+                    continue
+                if name.lower() in IGNORED_NAMES:
+                    continue
+                path = carpeta / name
+                if allowed and path.suffix.lower() not in allowed:
+                    continue
+                rel = path.relative_to(root).as_posix()
+                remote = f"{prefix}/{rel}" if prefix else rel
+                items.append(UploadItem(local=path, remote=remote,
+                                        size=entry.stat().st_size))
+                if on_progress is not None and len(items) % 250 == 0:
+                    on_progress(len(items))
+    items.sort(key=lambda i: i.local)
 
     return UploadPlan(root=root, items=items, prefix=prefix)
 

@@ -292,7 +292,8 @@ async function pick(mode, method, ...args) {
 }
 
 let _tokenDestino = 0
-export const TIMEOUT_DESTINO_MS = 75000
+// Latido de la inspección del destino: sin plazo total, solo falla si pasan tanto sin `destino_progreso`.
+export const SIN_PROGRESO_DESTINO_MS = 30000
 let _tokenPrechequeo = 0
 export const TIMEOUT_PRECHEQUEO_SIN_EVENTO_MS = 120000
 
@@ -517,8 +518,10 @@ export const api = {
   // Corre en un hilo del backend (el listado del bucket puede tardar y bloqueaba la UI); el
   // resultado llega por `atom:resultado` {kind:'destino', token, ...} y aquí se resuelve la promesa.
   // `signal` (AbortSignal, opcional) cancela la espera: quita el listener y rechaza con AbortError.
-  // Sin respuesta en TIMEOUT_DESTINO_MS también se quita el listener y se rechaza (error visible).
-  resultadoInspeccionarDestino: (destino, inspeccionId, signal) =>
+  // Sin plazo total: el backend manda `destino_progreso` {fase:'drive'|'bucket'|'comparando', n,
+  // total?, t_s} y solo se rechaza (SinProgresoError, distinto de un error real del backend) si
+  // pasan SIN_PROGRESO_DESTINO_MS sin ninguno. `onProgreso` (opcional) recibe esos campos.
+  resultadoInspeccionarDestino: (destino, inspeccionId, signal, onProgreso) =>
     new Promise((resolve, reject) => {
       const token = `${Date.now()}-${++_tokenDestino}`
       let timer = null
@@ -527,12 +530,29 @@ export const api = {
         if (timer) clearTimeout(timer)
         if (signal) signal.removeEventListener('abort', abortar)
       }
+      const armar = () => {
+        if (timer) clearTimeout(timer)
+        timer = setTimeout(() => {
+          quitar()
+          const err = new Error(`Sin progreso de la inspección en ${SIN_PROGRESO_DESTINO_MS / 1000} s`)
+          err.name = 'SinProgresoError'
+          reject(err)
+        }, SIN_PROGRESO_DESTINO_MS)
+      }
       function escucha(e) {
         const d = e.detail
-        if (!d || d.kind !== 'destino' || d.token !== token) return
-        quitar()
-        const { kind: _k, token: _t, ...resto } = d
-        resolve(resto)
+        if (!d || d.token !== token) return
+        if (d.kind === 'destino_progreso') {
+          armar()
+          if (typeof onProgreso === 'function') {
+            const { kind: _k, token: _t, ...resto } = d
+            try { onProgreso(resto) } catch { /* el progreso nunca rompe la inspección */ }
+          }
+        } else if (d.kind === 'destino') {
+          quitar()
+          const { kind: _k, token: _t, ...resto } = d
+          resolve(resto)
+        }
       }
       function abortar() {
         quitar()
@@ -543,10 +563,7 @@ export const api = {
       if (signal?.aborted) return abortar()
       if (signal) signal.addEventListener('abort', abortar)
       window.addEventListener('atom:resultado', escucha)
-      timer = setTimeout(() => {
-        quitar()
-        reject(new Error(`El backend no respondió a la inspección del destino en ${TIMEOUT_DESTINO_MS / 1000} s.`))
-      }, TIMEOUT_DESTINO_MS)
+      armar()
       call('resultado_inspeccionar_destino_start', destino, inspeccionId ?? null, token)
         .then((r) => {
           if (!r || r.started === false) {

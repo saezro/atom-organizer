@@ -203,7 +203,7 @@ describe('PanelResultado', () => {
     expect(await screen.findByText(/Carpeta con imágenes/)).toBeInTheDocument()
     expect(screen.getByText(/faltan 2/)).toBeInTheDocument()
     expect(api.resultadoPrechequeo).toHaveBeenCalledWith('/salida', expect.any(Function))
-    expect(api.resultadoInspeccionarDestino).toHaveBeenCalledWith('/salida', 7, expect.any(AbortSignal))
+    expect(api.resultadoInspeccionarDestino).toHaveBeenCalledWith('/salida', 7, expect.any(AbortSignal), expect.any(Function))
     expect(api.resultadoSubir).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('button', { name: 'Confirmar y subir' }))
     await waitFor(() => expect(api.resultadoSubir).toHaveBeenCalled())
@@ -479,7 +479,7 @@ describe('PanelResultado: estado automático', () => {
   it('calcula solo al montar, sin pulsar «Actualizar estado»', async () => {
     api.resultadoInspeccionarDestino.mockResolvedValue(dest(4))
     render(<PanelResultado carpeta="/salida" inspeccionId={7} ready />)
-    await waitFor(() => expect(api.resultadoInspeccionarDestino).toHaveBeenCalledWith('/salida', 7, expect.any(AbortSignal)))
+    await waitFor(() => expect(api.resultadoInspeccionarDestino).toHaveBeenCalledWith('/salida', 7, expect.any(AbortSignal), expect.any(Function)))
     expect((await screen.findAllByText(/4 pendientes/)).length).toBeGreaterThan(0)
   })
 
@@ -489,7 +489,7 @@ describe('PanelResultado: estado automático', () => {
     await waitFor(() => expect(api.resultadoInspeccionarDestino).toHaveBeenCalledTimes(1))
     rerender(<PanelResultado carpeta="/b" inspeccionId={7} ready />)
     rerender(<PanelResultado carpeta="/b" inspeccionId={8} ready />)
-    await waitFor(() => expect(api.resultadoInspeccionarDestino).toHaveBeenCalledWith('/b', 8, expect.any(AbortSignal)))
+    await waitFor(() => expect(api.resultadoInspeccionarDestino).toHaveBeenCalledWith('/b', 8, expect.any(AbortSignal), expect.any(Function)))
     expect(api.resultadoInspeccionarDestino).toHaveBeenCalledTimes(2)
   })
 
@@ -544,11 +544,37 @@ describe('PanelResultado: estado automático', () => {
     expect(await screen.findByText(/bridge roto/)).toBeInTheDocument()
   })
 
-  it('timeout/rechazo del bridge: error visible y el panel no se queda calculando', async () => {
-    api.resultadoInspeccionarDestino.mockRejectedValue(new Error('El backend no respondió a la inspección del destino en 75 s.'))
+  it('sin latido del bridge: error visible y el panel no se queda calculando', async () => {
+    api.resultadoInspeccionarDestino.mockRejectedValue(new Error('Sin progreso de la inspección en 30 s'))
     render(<PanelResultado carpeta="/salida" inspeccionId={7} ready />)
-    expect(await screen.findByText(/no respondió a la inspección del destino en 75 s/)).toBeInTheDocument()
+    expect(await screen.findByText(/Sin progreso de la inspección en 30 s/)).toBeInTheDocument()
     expect(screen.queryByText(/Calculando estado…/)).toBeNull()
+  })
+
+  it('enseña fase, contador, total estimado del recorrido anterior y transcurrido mientras calcula', async () => {
+    const d1 = diferida()
+    let alProgreso
+    api.resultadoInspeccionarDestino.mockImplementationOnce((_c, _i, _s, onP) => { alProgreso = onP; return d1.p })
+    const { rerender } = render(<PanelResultado carpeta="/salida" inspeccionId={7} ready />)
+    await waitFor(() => expect(alProgreso).toBeTypeOf('function'))
+    await act(async () => { alProgreso({ fase: 'drive', n: 12300, t_s: 10 }) })
+    await act(async () => { alProgreso({ fase: 'bucket', n: 31000, t_s: 10 }) })
+    expect(screen.getByText('Recorriendo Drive: 12.300 ficheros')).toBeInTheDocument()  // sin total previo: sin restante
+    expect(screen.getByText('Listando bucket: 31.000 objetos')).toBeInTheDocument()
+    await act(async () => { alProgreso({ fase: 'comparando', n: 0, total: 50000, t_s: 20 }) })
+    expect(screen.getByText(/Comparando 50\.000 ficheros…/)).toBeInTheDocument()
+    await act(async () => { d1.res({ ...dest(1), n_recorridos: 50000 }) })
+    await waitFor(() => expect(screen.queryByText(/Calculando estado…/)).toBeNull())
+    // Segunda pasada de la misma carpeta: el total sale del recorrido anterior y hay restante.
+    const d2 = diferida()
+    let alProgreso2
+    api.resultadoInspeccionarDestino.mockImplementationOnce((_c, _i, _s, onP) => { alProgreso2 = onP; return d2.p })
+    fireEvent.click(screen.getByRole('button', { name: /Actualizar estado/ }))
+    await waitFor(() => expect(alProgreso2).toBeTypeOf('function'))
+    await act(async () => { alProgreso2({ fase: 'drive', n: 10000, t_s: 10 }) })
+    expect(screen.getByText(/Recorriendo Drive: 10\.000 ficheros de ~50\.000 · restante ~00:40/)).toBeInTheDocument()
+    await act(async () => { d2.res(dest(1)) })
+    rerender(<PanelResultado carpeta="/salida" inspeccionId={7} ready />)
   })
 
   it('cambiar de carpeta cancela (abort) la petición anterior', async () => {

@@ -852,3 +852,120 @@ def test_resolver_raiz_limita_ascenso_a_3_niveles(tmp_path):
 ])
 def test_clasificar_sufijo_point(rel, esperado):
     assert sr.clasificar(rel, frozenset([rel])) == esperado
+
+
+# --- build_plan con scandir == rglob anterior; inspección con progreso y en paralelo -------
+
+def _plan_rglob_legacy(root: Path, prefix: str, suffixes):
+    """Implementación anterior de `build_plan` (sorted(rglob)): referencia de orden y filtros."""
+    allowed = {s.lower() for s in suffixes}
+    out = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        if ".organizado" in path.relative_to(root).parts:
+            continue
+        if path.name.lower() in cu.IGNORED_NAMES:
+            continue
+        if allowed and path.suffix.lower() not in allowed:
+            continue
+        rel = path.relative_to(root).as_posix()
+        out.append((path, f"{prefix}/{rel}" if prefix else rel, path.stat().st_size))
+    return out
+
+
+@pytest.mark.parametrize("suffixes", [(), (".tiff", ".csv"), None])
+def test_build_plan_scandir_igual_que_rglob_orden_y_filtros(tmp_path, suffixes):
+    _arbol(tmp_path, {
+        "a.txt": b"1", "a/b.tiff": b"22", "a/B.CSV": b"3", "a-b/c.tiff": b"4", "a.b/c.tiff": b"5",
+        "Z/x/y/z.tiff": b"6", "z/x.TIFF": b"77", "Thumbs.db": b"t", "TERMICA/desktop.ini": b"d",
+        "TERMICA/.DS_Store": b"s", ".organizado/otro.csv": b"o", "sub/.organizado/m.tiff": b"o",
+        "sub/ok.tiff": b"8", "vacia/.keep": b"", "ñ/é.tiff": b"9",
+    })
+    (tmp_path / "carpeta_vacia").mkdir()
+    ref_suf = cu.FLIGHT_SUFFIXES if suffixes is None else suffixes
+    plan = cu.build_plan(tmp_path, "pre/fijo", suffixes=suffixes)
+    legacy = _plan_rglob_legacy(tmp_path, "pre/fijo", ref_suf)
+    assert [(i.local, i.remote, i.size) for i in plan.items] == legacy
+    assert legacy  # el árbol de prueba no es vacío
+    assert not any(".organizado" in i.remote for i in plan.items)
+
+
+def test_build_plan_scandir_no_sigue_enlaces_a_carpetas_pero_cuenta_enlaces_a_ficheros(tmp_path):
+    _arbol(tmp_path, {"real/a.tiff": b"1", "f.tiff": b"22"})
+    try:
+        (tmp_path / "enlace_dir").symlink_to(tmp_path / "real", target_is_directory=True)
+        (tmp_path / "enlace_f.tiff").symlink_to(tmp_path / "f.tiff")
+    except OSError:
+        pytest.skip("sin symlinks")
+    plan = cu.build_plan(tmp_path, "", suffixes=())
+    assert [(i.local, i.remote, i.size) for i in plan.items] == _plan_rglob_legacy(tmp_path, "", ())
+
+
+def test_build_plan_on_progress_y_should_stop(tmp_path):
+    tmp_path = _arbol(tmp_path / "raiz", {f"d{i % 3}/f{i}.tiff": b"x" for i in range(600)})
+    vistos = []
+    plan = cu.build_plan(tmp_path, "", suffixes=(), on_progress=vistos.append)
+    assert vistos == [250, 500] and len(plan.items) == 600
+    llamadas = []
+    plan = cu.build_plan(tmp_path, "", suffixes=(), should_stop=lambda: llamadas.append(1) or len(llamadas) > 10)
+    assert len(plan.items) < 600
+
+
+class ProveedorConProgreso(ProveedorFalso):
+    soporta_progreso_listado = True
+
+    def listar_remotos(self, prefix, on_pagina=None):
+        if on_pagina:
+            on_pagina(1000, 1)
+            on_pagina(1500, 2)
+        return self.remotos
+
+
+def test_inspeccionar_destino_progreso_por_fases(tmp_path):
+    tmp_path = _arbol(tmp_path / "raiz", {"CSVs/a_meta.csv": b"x", "TERMICA/PB1/V1/a_T.tiff": b"t"})
+    ev = []
+    r = sr.inspeccionar_destino(tmp_path, 7, None, proveedor=ProveedorConProgreso(dict([_remoto("CSVs/a_meta.csv", b"x")])),
+                                on_progreso=lambda fase, n, total=None: ev.append((fase, n, total)))
+    assert r["ok"] and r["n_recorridos"] == 2
+    assert ("bucket", 1000, None) in ev and ("bucket", 1500, None) in ev
+    assert ev[-1] == ("comparando", 0, 2)
+
+
+def test_inspeccionar_destino_lista_y_recorre_en_paralelo(tmp_path, monkeypatch):
+    import threading
+    _arbol(tmp_path, {"CSVs/a_meta.csv": b"x"})
+    en_recorrido, en_listado = threading.Event(), threading.Event()
+    real = sr.seleccionar
+
+    def seleccionar_espera(*a, **k):
+        en_recorrido.set()
+        assert en_listado.wait(5), "el listado no arrancó mientras se recorría la carpeta (secuencial)"
+        return real(*a, **k)
+
+    class Prov(ProveedorFalso):
+        def listar_remotos(self, prefix):
+            en_listado.set()
+            assert en_recorrido.wait(5), "el recorrido no arrancó mientras se listaba (secuencial)"
+            return self.remotos
+
+    monkeypatch.setattr(sr, "seleccionar", seleccionar_espera)
+    r = sr.inspeccionar_destino(tmp_path, 7, None, proveedor=Prov({}))
+    assert r["ok"], r
+
+
+def test_inspeccionar_destino_listado_truncado_es_error_no_parcial(tmp_path):
+    _arbol(tmp_path, {"CSVs/a_meta.csv": b"x"})
+
+    class Truncado(ProveedorFalso):
+        def listar_remotos(self, prefix):
+            raise cu.ListadoTruncado("más de 2000000 objetos: listado truncado")
+
+    r = sr.inspeccionar_destino(tmp_path, 7, None, proveedor=Truncado())
+    assert r["ok"] is False and r["existe"] is None and "truncado" in r["error"] and "desglose" not in r
+
+
+def test_inspeccionar_destino_should_stop_descarta_el_resultado(tmp_path):
+    _arbol(tmp_path, {f"TERMICA/PB1/V1/{i}_T.tiff": b"x" for i in range(10)})
+    r = sr.inspeccionar_destino(tmp_path, 7, None, proveedor=ProveedorFalso({}), should_stop=lambda: True)
+    assert r["ok"] is False and r.get("cancelada") is True and "desglose" not in r

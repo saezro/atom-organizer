@@ -21,6 +21,35 @@ export function textoEta(seg) {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
 }
 
+const ETIQ_FASE_DESTINO = { drive: 'Recorriendo Drive', bucket: 'Listando bucket', comparando: 'Comparando' }
+
+// Líneas de progreso de la inspección del destino. `fases` = último evento por fase
+// ({n, total?, t_s}); `totalPrevio` = ficheros del último recorrido de esa carpeta (solo
+// entonces hay "restante": sin total no se inventa); `seg` = tiempo transcurrido.
+export function lineasProgresoDestino(fases, totalPrevio, seg) {
+  const l = []
+  const d = fases?.drive
+  if (d) {
+    const total = d.total ?? totalPrevio ?? null
+    let t = `${ETIQ_FASE_DESTINO.drive}: ${miles(d.n)} ficheros`
+    if (total) {
+      t += ` de ~${miles(total)}`
+      const resto = d.n > 0 && d.t_s > 0 && total > d.n ? (total - d.n) * (d.t_s / d.n) : null
+      const eta = textoEta(resto)
+      if (eta) t += ` · restante ~${eta}`
+    }
+    l.push(t)
+  }
+  const b = fases?.bucket
+  if (b) l.push(`${ETIQ_FASE_DESTINO.bucket}: ${miles(b.n)} objetos`)
+  const c = fases?.comparando
+  if (c) l.push(`${ETIQ_FASE_DESTINO.comparando}${c.total != null ? ` ${miles(c.total)} ficheros` : ''}…`)
+  if (!l.length) l.push('Preparando la inspección…')
+  const el = textoEta(seg)
+  if (el) l.push(`Transcurrido ${el}`)
+  return l
+}
+
 // `mbps` del backend son megabITS/s; al operario se le enseñan MB/s (megabytes).
 export function textoVelocidad(e) {
   if (!e || e.mbps == null || e.fase === 'listando' || e.comprobando) return ''
@@ -190,6 +219,13 @@ export default function PanelResultado({ carpeta, inspeccionId, ready, variante 
   const [avisoRaiz, setAvisoRaiz] = useState('')
   const [raizReal, setRaizReal] = useState('')  // raíz a la que el backend ajusta la carpeta elegida
   const ultimaSel = useRef(null)
+  // Progreso en vivo de la inspección del destino ({inicio, fases:{drive|bucket|comparando}}) y
+  // memoria del nº de ficheros del último recorrido por carpeta (da el total de la barra).
+  const [progDestino, setProgDestino] = useState(null)
+  const [ahoraDest, setAhoraDest] = useState(() => Date.now())
+  const totalesCarpeta = useRef({})
+  // Inspección en curso {sel, promesa, listo}: `revisar()` la reutiliza en vez de lanzar otra.
+  const inspeccionRef = useRef(null)
   // «Al terminar, subir el resto»: lo ejecuta el backend al acabar urgentes (marcada por defecto).
   const [encadenar, setEncadenar] = useState(true)
   const encadenarRef = useRef(true)
@@ -274,6 +310,12 @@ export default function PanelResultado({ carpeta, inspeccionId, ready, variante 
   const claveEstado = `${carpeta}\u0000${inspeccionId}\u0000${tick}`
   const calculando = elegible && hecho !== claveEstado
 
+  useEffect(() => {
+    if (!calculando) return undefined
+    const id = setInterval(() => setAhoraDest(Date.now()), 1000)
+    return () => clearInterval(id)
+  }, [calculando])
+
   // Estado del destino: se calcula solo al entrar, al cambiar carpeta/inspección (con debounce)
   // y al acabar cada subida; `tick` lo fuerza (botón). Una respuesta de una selección
   // anterior se descarta (`vivo` pasa a false en la limpieza del efecto).
@@ -286,6 +328,7 @@ export default function PanelResultado({ carpeta, inspeccionId, ready, variante 
     setBloqueo('')
     setAvisoRaiz('')
     setHecho(null)
+    setProgDestino(null)
     if (!(ready && carpeta && inspeccionId) || sinCred || subiendo) return undefined
     if (typeof api.resultadoInspeccionarDestino !== 'function') {
       setErrorEstado('método resultadoInspeccionarDestino no disponible'); setHecho(claveEstado); return undefined
@@ -298,7 +341,16 @@ export default function PanelResultado({ carpeta, inspeccionId, ready, variante 
     const retraso = ultimaSel.current === null || ultimaSel.current === sel ? 0 : DEBOUNCE_ESTADO_MS
     ultimaSel.current = sel
     const t = setTimeout(() => {
-      new Promise((resolve) => resolve(api.resultadoInspeccionarDestino(carpeta, inspeccionId, ctl.signal)))
+      setProgDestino({ inicio: Date.now(), fases: {} })
+      const alProgreso = (ev) => {
+        if (!vivo || !ev?.fase) return
+        setProgDestino((p) => ({ inicio: p?.inicio ?? Date.now(), fases: { ...(p?.fases || {}), [ev.fase]: ev } }))
+      }
+      const reg = { sel, listo: false, promesa: null }
+      reg.promesa = new Promise((resolve) => resolve(api.resultadoInspeccionarDestino(carpeta, inspeccionId, ctl.signal, alProgreso)))
+      inspeccionRef.current = reg
+      reg.promesa
+        .finally(() => { reg.listo = true })
         .then((d) => {
           if (!vivo) return
           if (!d || typeof d !== 'object') throw new Error('respuesta vacía del backend')
@@ -312,6 +364,7 @@ export default function PanelResultado({ carpeta, inspeccionId, ready, variante 
           if (d.ok === false) throw new Error(d.error || 'No se pudo inspeccionar el destino en el bucket.')
           setDesglose(d.desglose || null)
           setSinClasDestino(Array.isArray(d.sin_clasificar_lista) ? d.sin_clasificar_lista : null)
+          if (d.n_recorridos > 0) totalesCarpeta.current[carpeta] = d.n_recorridos
           setHecho(clave)
         })
         .catch((e) => {
@@ -351,10 +404,17 @@ export default function PanelResultado({ carpeta, inspeccionId, ready, variante 
         return { n: ev.n, pasos }
       })
     }
+    // Si ya hay una inspección de ESTA carpeta e inspección en curso (la del estado), se espera
+    // a ella en vez de lanzar otra. Si esa se cancela (cambio de selección/limpieza) se pide una nueva.
+    const enCurso = inspeccionRef.current
+    const nueva = () => api.resultadoInspeccionarDestino(carpeta, inspeccionId)
+    const pedirDestino = () => (enCurso && !enCurso.listo && enCurso.sel === `${carpeta}\u0000${inspeccionId}`
+      ? enCurso.promesa.catch((e) => { if (e?.name === 'AbortError') return nueva(); throw e })
+      : nueva())
     try {
       const [pre, destino] = await Promise.all([
         api.resultadoPrechequeo(carpeta, alProgreso),
-        api.resultadoInspeccionarDestino(carpeta, inspeccionId),
+        pedirDestino(),
       ])
       if (!pre || typeof pre !== 'object' || !Array.isArray(pre.checks)) {
         throw new Error('Respuesta inesperada del prechequeo de la subida')
@@ -506,7 +566,13 @@ export default function PanelResultado({ carpeta, inspeccionId, ready, variante 
       </header>
 
       {calculando && (
-        <span className="field-hint sub-calculando" role="status" aria-live="polite"><Spinner /> Calculando estado…</span>
+        <div className="sub-calculando-bloque" role="status" aria-live="polite">
+          <span className="field-hint sub-calculando"><Spinner /> Calculando estado…</span>
+          {lineasProgresoDestino(
+            progDestino?.fases, totalesCarpeta.current[carpeta],
+            progDestino ? Math.max(0, (ahoraDest - progDestino.inicio) / 1000) : null,
+          ).map((t, i) => <span key={i} className="field-hint sub-calculando-linea">{t}</span>)}
+        </div>
       )}
       {bloqueo && <span className="field-hint hint-warn" role="alert">Subida bloqueada: {bloqueo}</span>}
       {avisoRaiz && !bloqueo && <span className="field-hint hint-warn" role="status">{avisoRaiz}</span>}

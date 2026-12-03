@@ -485,6 +485,7 @@ def _es_error_de_red(exc: BaseException) -> bool:
 
 
 MAX_INTENTOS_RESULTADO = 3
+PROGRESO_DESTINO_MIN_S = 0.5  # throttle de `destino_progreso` por fase
 
 MSG_SUBIDA_EN_COLA = "Sin conexión: subida en cola, se enviará al volver la red."
 
@@ -661,6 +662,10 @@ class Api:
         self._hay_resto = False  # la subida en curso tiene fase de resto
         self._resultado_lock = threading.Lock()
         self._destino_token_ultimo = None  # última consulta de `resultado_inspeccionar_destino_start`
+        # Inspecciones del destino EN CURSO por (carpeta, inspección): una petición igual se
+        # adjunta a la que corre (no hay segundo recorrido de la carpeta); se limpia al terminar.
+        self._destino_en_curso: dict = {}
+        self._destino_lock = threading.Lock()
         # `estadillo_subir` no tenía mutex propio (a diferencia de
         # `cloud_upload`/`self._uploading`): dos clicks seguidos (doble-tap
         # del tactil resistivo, o un `call()` del bridge que reintenta tras
@@ -4269,8 +4274,10 @@ class Api:
         threading.Thread(target=worker, daemon=True).start()
         return {"started": True}
 
-    def resultado_inspeccionar_destino(self, destino: str, inspeccion_id: int | None) -> dict:
-        """Qué hay ya en el destino del bucket (solo lista). Exige credencial válida."""
+    def resultado_inspeccionar_destino(self, destino: str, inspeccion_id: int | None, *,
+                                       on_progreso=None, should_stop=None) -> dict:
+        """Qué hay ya en el destino del bucket (solo lista). Exige credencial válida.
+        `on_progreso(fase, n, total)` y `should_stop()` se pasan a `sr.inspeccionar_destino`."""
         from atom_core import subida_resultado as sr
         vacio = {"ok": False, "existe": None, "n_objetos": 0, "bytes": 0, "sobrescribe": []}
         if not inspeccion_id:
@@ -4280,7 +4287,8 @@ class Api:
             cred = sr.credencial_resultado(auth)
             if not cred["ok"]:
                 return {**vacio, "error": cred["reason"], "detalle": cred["reason"]}
-            return sr.inspeccionar_destino(destino, int(inspeccion_id), auth)
+            return sr.inspeccionar_destino(destino, int(inspeccion_id), auth,
+                                           on_progreso=on_progreso, should_stop=should_stop)
         except Exception as exc:  # noqa: BLE001
             return {**vacio, "error": f"{type(exc).__name__}: {exc}", "detalle": str(exc)}
 
@@ -4289,25 +4297,77 @@ class Api:
         """Igual que `resultado_inspeccionar_destino` pero en un hilo: listar un bucket grande
         tarda y bloqueaba la UI («El programa tardó demasiado en responder»). El resultado llega
         por `atom:resultado` como `{kind:'destino', token, ...}`; `token` lo pone la UI para
-        descartar respuestas de selecciones anteriores. Solo cuenta la última consulta: un hilo
-        cuyo token ya no es el último sale sin consultar el bucket ni empujar nada."""
+        descartar respuestas de selecciones anteriores. Solo cuenta la última consulta.
+
+        Durante la inspección llegan `{kind:'destino_progreso', token, fase:'drive'|'bucket'|
+        'comparando', n, total?, t_s}` (como mucho uno cada 500 ms por fase): es el latido que
+        la UI espera en vez de un plazo fijo.
+
+        Una petición para la misma (carpeta, inspección) que otra en curso se ADJUNTA a ella
+        (no recorre la carpeta dos veces) y recibe su progreso y su resultado. Si la última
+        consulta pasa a ser otra carpeta/inspección, la inspección en curso se corta y no
+        empuja nada. Nada se guarda al terminar."""
         if not token:
             return {"started": False, "reason": "Falta el token de la consulta."}
-        self._destino_token_ultimo = token
+        clave = (str(destino), int(inspeccion_id) if inspeccion_id else None)
+        with self._destino_lock:
+            self._destino_token_ultimo = token
+            for k, e in self._destino_en_curso.items():
+                if k != clave:
+                    e["obsoleta"] = True
+            entry = self._destino_en_curso.get(clave)
+            if entry is not None and not entry["obsoleta"]:
+                entry["tokens"].add(token)
+                logger.info("resultado_inspeccionar_destino_start: petición adjuntada a la inspección "
+                            "en curso (carpeta=%s inspeccion=%s)", destino, inspeccion_id)
+                return {"started": True, "adjuntada": True}
+            entry = {"tokens": {token}, "obsoleta": False, "t0": time.monotonic()}
+            self._destino_en_curso[clave] = entry
+
+        def empujar(detalle: dict, tok: str) -> None:
+            try:
+                self._push_resultado({**detalle, "token": tok})
+            except Exception:  # noqa: BLE001 - el hilo no debe morir en silencio
+                logger.exception("resultado_inspeccionar_destino_start: no se pudo empujar el evento (token=%s)", tok)
+
+        ultimos: dict = {}
+
+        def on_progreso(fase, n, total=None) -> None:
+            ahora = time.monotonic()
+            if fase in ultimos and ahora - ultimos[fase] < PROGRESO_DESTINO_MIN_S:
+                return
+            ultimos[fase] = ahora
+            with self._destino_lock:
+                tok = self._destino_token_ultimo
+                vivo = tok in entry["tokens"] and not entry["obsoleta"]
+            if not vivo:
+                return
+            ev = {"kind": "destino_progreso", "fase": fase, "n": int(n),
+                  "t_s": round(ahora - entry["t0"], 1)}
+            if total is not None:
+                ev["total"] = int(total)
+            empujar(ev, tok)
+
+        def should_stop() -> bool:
+            return entry["obsoleta"]
 
         def worker() -> None:
-            if self._destino_token_ultimo != token:
-                return
             try:
-                r = self.resultado_inspeccionar_destino(destino, inspeccion_id)
-            except Exception as exc:  # noqa: BLE001 - llega a la UI como error visible
-                r = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-            if self._destino_token_ultimo != token:
-                return
-            try:
-                self._push_resultado({**r, "kind": "destino", "token": token})
-            except Exception:  # noqa: BLE001 - el hilo no debe morir en silencio
-                logger.exception("resultado_inspeccionar_destino_start: no se pudo empujar el resultado (token=%s)", token)
+                r = None
+                if not entry["obsoleta"]:
+                    try:
+                        r = self.resultado_inspeccionar_destino(
+                            destino, inspeccion_id, on_progreso=on_progreso, should_stop=should_stop)
+                    except Exception as exc:  # noqa: BLE001 - llega a la UI como error visible
+                        r = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            finally:
+                with self._destino_lock:
+                    if self._destino_en_curso.get(clave) is entry:
+                        del self._destino_en_curso[clave]
+                    tok = self._destino_token_ultimo
+                    vivo = tok in entry["tokens"] and not entry["obsoleta"]
+            if r is not None and vivo:
+                empujar({**r, "kind": "destino"}, tok)
 
         threading.Thread(target=worker, daemon=True).start()
         return {"started": True}

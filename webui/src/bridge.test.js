@@ -154,24 +154,62 @@ describe('bridge en modo pywebview (Windows)', () => {
     }
   })
 
-  // Inspección del destino: el resultado llega por evento. Si el backend nunca
-  // contesta, la promesa rechaza con error visible tras TIMEOUT_DESTINO_MS y
-  // el listener `atom:resultado` se quita (sin fugas).
-  it('resultadoInspeccionarDestino rechaza tras TIMEOUT_DESTINO_MS y quita el listener', async () => {
+  // Inspección del destino: el resultado llega por evento y NO hay plazo total; solo
+  // falla si pasan SIN_PROGRESO_DESTINO_MS sin `destino_progreso` (latido), con un error
+  // distinto (SinProgresoError) de uno real del backend, y el listener se quita.
+  it('resultadoInspeccionarDestino rechaza tras SIN_PROGRESO_DESTINO_MS sin latido y quita el listener', async () => {
     window.pywebview = { api: { resultado_inspeccionar_destino_start: vi.fn(async () => ({ started: true })) } }
-    const { api, TIMEOUT_DESTINO_MS } = await import('./bridge.js')
+    const { api, SIN_PROGRESO_DESTINO_MS } = await import('./bridge.js')
     const quitar = vi.spyOn(window, 'removeEventListener')
     vi.useFakeTimers()
     try {
-      const pendiente = expect(api.resultadoInspeccionarDestino('D:/x', 1)).rejects.toThrow(/no respondió a la inspección del destino/)
-      await vi.advanceTimersByTimeAsync(TIMEOUT_DESTINO_MS - 1)
+      const pendiente = api.resultadoInspeccionarDestino('D:/x', 1).then(() => null, (e) => e)
+      await vi.advanceTimersByTimeAsync(SIN_PROGRESO_DESTINO_MS - 1)
       await vi.advanceTimersByTimeAsync(1)
-      await pendiente
+      const err = await pendiente
+      expect(err.name).toBe('SinProgresoError')
+      expect(err.message).toBe('Sin progreso de la inspección en 30 s')
       expect(quitar).toHaveBeenCalledWith('atom:resultado', expect.any(Function))
     } finally {
       vi.useRealTimers()
       quitar.mockRestore()
     }
+  })
+
+  it('resultadoInspeccionarDestino: cada destino_progreso rearma el latido (sin plazo total) y llega a onProgreso', async () => {
+    window.pywebview = { api: { resultado_inspeccionar_destino_start: vi.fn(async () => ({ started: true })) } }
+    const { api, SIN_PROGRESO_DESTINO_MS } = await import('./bridge.js')
+    vi.useFakeTimers()
+    try {
+      const prog = []
+      const pendiente = api.resultadoInspeccionarDestino('D:/x', 1, undefined, (p) => prog.push(p)).then((r) => r, (e) => e)
+      await vi.advanceTimersByTimeAsync(0)
+      const token = window.pywebview.api.resultado_inspeccionar_destino_start.mock.calls[0][2]
+      const emitir = (d) => window.dispatchEvent(new CustomEvent('atom:resultado', { detail: d }))
+      // 5 latidos separados 25 s: 125 s en total, mucho más que el antiguo plazo fijo.
+      for (let i = 1; i <= 5; i++) {
+        await vi.advanceTimersByTimeAsync(SIN_PROGRESO_DESTINO_MS - 5000)
+        emitir({ kind: 'destino_progreso', token, fase: 'bucket', n: i * 1000, t_s: i * 25 })
+      }
+      emitir({ kind: 'destino_progreso', token: 'otro', fase: 'drive', n: 1, t_s: 1 })
+      expect(prog).toHaveLength(5)
+      expect(prog[4]).toEqual({ fase: 'bucket', n: 5000, t_s: 125 })
+      emitir({ kind: 'destino', token, ok: true, n_objetos: 5000 })
+      expect(await pendiente).toEqual({ ok: true, n_objetos: 5000 })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('resultadoInspeccionarDestino: un error real del backend llega como resultado, no como SinProgresoError', async () => {
+    window.pywebview = { api: { resultado_inspeccionar_destino_start: vi.fn(async () => ({ started: true })) } }
+    const { api } = await import('./bridge.js')
+    const pendiente = api.resultadoInspeccionarDestino('D:/x', 1)
+    await Promise.resolve()
+    await Promise.resolve()
+    const token = window.pywebview.api.resultado_inspeccionar_destino_start.mock.calls[0][2]
+    window.dispatchEvent(new CustomEvent('atom:resultado', { detail: { kind: 'destino', token, ok: false, error: 'bucket inaccesible' } }))
+    expect(await pendiente).toEqual({ ok: false, error: 'bucket inaccesible' })
   })
 
   it('resultadoSubir mantiene plazo largo; resultadoPrechequeo es asíncrono con progreso y plazo sin eventos', async () => {

@@ -198,14 +198,25 @@ class Seleccion:
     sin_clasificar_lista: list = field(default_factory=list)  # [{ruta, motivo}]
     omitidos_duplicado: int = 0
     avisos: list = field(default_factory=list)
+    n_recorridos: int = 0  # ficheros que vio el recorrido (antes de repartir)
 
 
-def seleccionar(destino, prefijo: str) -> Seleccion:
-    """Recorre la salida con `build_plan` (sin filtro de extensiones) y reparte."""
+class InspeccionCancelada(RuntimeError):
+    """La inspección se cortó (`should_stop`): el resultado parcial NO es utilizable."""
+
+
+def seleccionar(destino, prefijo: str, *, on_progress=None, should_stop=None) -> Seleccion:
+    """Recorre la salida con `build_plan` (sin filtro de extensiones) y reparte.
+
+    `on_progress(n)` = ficheros recorridos hasta ahora. Si `should_stop()` corta el
+    recorrido lanza `InspeccionCancelada`: un plan parcial repartiría mal."""
     destino = Path(destino)
-    plan = cu.build_plan(destino, prefijo, suffixes=())  # () = sin filtro; ya salta `.organizado`
+    plan = cu.build_plan(destino, prefijo, suffixes=(),  # () = sin filtro; ya salta `.organizado`
+                         on_progress=on_progress, should_stop=should_stop)
+    if should_stop is not None and should_stop():
+        raise InspeccionCancelada("Recorrido de la carpeta cancelado.")
     sin_ord, avisos = sin_ordenar_ultima_ejecucion(destino)
-    sel = Seleccion(avisos=list(avisos))
+    sel = Seleccion(avisos=list(avisos), n_recorridos=len(plan.items))
     rels = frozenset(i.local.relative_to(destino).as_posix() for i in plan.items)
     for item in plan.items:
         rel = item.local.relative_to(destino).as_posix()
@@ -946,17 +957,32 @@ def _desglose_por_pb(items, remotos: dict, pref: str) -> list[dict]:
     return sorted(grupos.values(), key=lambda g: _clave_pb(g["pb"]))
 
 
-def inspeccionar_destino(destino, inspeccion_id: int, auth, *, proveedor=None) -> dict:
+def inspeccionar_destino(destino, inspeccion_id: int, auth, *, proveedor=None,
+                         on_progreso=None, should_stop=None) -> dict:
     """Qué hay ya en el prefijo destino del bucket (solo LIST: sin MD5, sin escrituras).
 
     `sobrescribe` = rutas relativas (`CSVs/`, `ESTADILLOS/`, `INDICE_*`) que la salida local
     subiría y que ya existen en el bucket (candidatas a sobrescribirse). Un error de red o
     de credencial NO se silencia: `ok=False` con `error`.
+
+    El listado del bucket y el recorrido de la carpeta local van en paralelo.
+    `on_progreso(fase, n, total=None)` con fase `drive` (ficheros recorridos), `bucket`
+    (objetos listados) o `comparando`; `should_stop()` corta el recorrido local y descarta
+    el resultado (`cancelada=True`).
     """
     base = {"ok": True, "existe": False, "n_objetos": 0, "bytes": 0, "sobrescribe": [],
             "prefijo": None, "error": None, "detalle": "", "sin_manifiesto": False,
             "raiz": None, "aviso_raiz": ""}
     logger.info("inspeccionar_destino: inicio carpeta=%s inspeccion=%s", destino, inspeccion_id)
+    t0 = time.monotonic()
+
+    def avisar(fase, n, total=None):
+        if on_progreso is not None:
+            try:
+                on_progreso(fase, n, total)
+            except Exception:  # noqa: BLE001 - el progreso nunca rompe la inspección
+                logger.debug("inspeccionar_destino: on_progreso falló", exc_info=True)
+
     try:
         if not Path(destino).is_dir():
             raise SubidaResultadoError(f"La carpeta {destino} no existe o no es accesible")
@@ -966,30 +992,74 @@ def inspeccionar_destino(destino, inspeccion_id: int, auth, *, proveedor=None) -
         proveedor = proveedor or ProveedorResultado(auth, inspeccion_id)
         prefijo = proveedor.prefijo_destino()
         base["prefijo"] = prefijo
-        remotos = proveedor.listar_remotos(prefijo)
-        if remotos is None:
-            raise SubidaResultadoError("No se pudo consultar el contenido del bucket.")
+        destino = Path(destino)
+        fallo = threading.Event()  # un fallo del listado corta enseguida el recorrido local
+
+        def parar() -> bool:
+            return fallo.is_set() or (should_stop is not None and should_stop())
+
+        def listar():
+            t = time.monotonic()
+            try:
+                if getattr(proveedor, "soporta_progreso_listado", False):
+                    r = proveedor.listar_remotos(
+                        prefijo, on_pagina=lambda objetos, _paginas: avisar("bucket", objetos))
+                else:
+                    r = proveedor.listar_remotos(prefijo)
+            finally:
+                logger.info("inspeccionar_destino: listado bucket %.1f s", time.monotonic() - t)
+            return r
+
+        def recorrer():
+            t = time.monotonic()
+            try:
+                return seleccionar(destino, prefijo, on_progress=lambda n: avisar("drive", n),
+                                   should_stop=parar)
+            finally:
+                logger.info("inspeccionar_destino: recorrido carpeta %.1f s", time.monotonic() - t)
+
+        sel = None
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="inspeccion-destino") as ex:
+            f_bucket = ex.submit(listar)
+            f_sel = ex.submit(recorrer) if destino.is_dir() else None
+            try:
+                remotos = f_bucket.result()
+            except BaseException:
+                fallo.set()
+                raise
+            if remotos is None:
+                fallo.set()
+                raise SubidaResultadoError("No se pudo consultar el contenido del bucket.")
+            if f_sel is not None:
+                sel = f_sel.result()
+        if should_stop is not None and should_stop():
+            raise InspeccionCancelada("Inspección cancelada.")
         pref = prefijo.strip("/") + "/"
         base["n_objetos"] = len(remotos)
         base["bytes"] = sum(max(0, r.size) for r in remotos.values())
         base["existe"] = bool(remotos)
         sobre: list[str] = []
-        destino = Path(destino)
-        if destino.is_dir():
-            sel = seleccionar(destino, prefijo)
+        if sel is not None:
+            t = time.monotonic()
+            avisar("comparando", 0, len(sel.urgentes) + len(sel.resto))
             base["desglose"] = {"urgentes": _desglose_barato(sel.urgentes, remotos),
                                 "resto": _desglose_barato(sel.resto, remotos)}
             base["por_pb"] = _desglose_por_pb([*sel.urgentes, *sel.resto], remotos, pref)
             base["sin_clasificar"] = sel.sin_clasificar
             base["sin_clasificar_lista"] = list(sel.sin_clasificar_lista)
+            base["n_recorridos"] = sel.n_recorridos
             for it in ([*sel.urgentes, *sel.resto] if remotos else []):
                 rel = it.remote[len(pref):] if it.remote.startswith(pref) else it.remote
                 if it.remote in remotos and es_sobrescribible(rel):
                     sobre.append(rel)
+            logger.info("inspeccionar_destino: comparación %.1f s", time.monotonic() - t)
         base["sobrescribe"] = sorted(sobre)
         base["detalle"] = (f"El destino {prefijo} ya tiene {base['n_objetos']} objeto(s) "
                            f"({base['bytes']} bytes); {len(sobre)} se sobrescribirían."
                            if remotos else f"El destino {prefijo} está vacío.")
+    except InspeccionCancelada as exc:
+        base.update(ok=False, existe=None, cancelada=True, error=str(exc),
+                    detalle=f"Inspección cancelada: {exc}")
     except cu.ListadoTruncado as exc:
         base.update(ok=False, existe=None, error=str(exc), detalle=f"No verificable: {exc}")
     except SubidaResultadoError as exc:
@@ -999,7 +1069,8 @@ def inspeccionar_destino(destino, inspeccion_id: int, auth, *, proveedor=None) -
         base.update(ok=False, existe=None, error=f"{type(exc).__name__}: {exc}",
                     detalle=f"No se pudo inspeccionar el destino: {exc}")
     if base["ok"]:
-        logger.info("inspeccionar_destino: fin carpeta=%s objetos=%s", destino, base["n_objetos"])
+        logger.info("inspeccionar_destino: fin carpeta=%s objetos=%s total=%.1f s",
+                    destino, base["n_objetos"], time.monotonic() - t0)
     else:
         logger.warning("inspeccionar_destino: FALLO carpeta=%s: %s", destino, base["error"])
     return base
