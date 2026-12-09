@@ -315,6 +315,17 @@ export const api = {
   // grandes. Devuelve {started} al instante; el resultado llega por el
   // evento `atom:analisis` (scope 'estadillos', kind 'done').
   estadillosDetectarStart: (carpeta) => call('estadillos_detectar_start', carpeta),
+  // Modo «recibir del portátil»: en vez de elegir el fichero a mano, se
+  // espera a que otro equipo de la misma red (`organizer.local`) lo envíe.
+  // `estadilloEsperaIniciar` arranca la espera para la inspección elegida;
+  // `estadilloEsperaEstado` se poll-ea desde `EsperaEstadillo` cada 2 s y
+  // devuelve {esperando, inspeccion, fotos:{total, primera, ultima,
+  // calculando}, recibido, rutas, errores}. Al ver `recibido:true` el front
+  // toma `rutas` y sigue por el mismo camino de validación que un CSV
+  // elegido a mano.
+  estadilloEsperaIniciar: (carpeta, inspeccion) => call('estadillo_espera_iniciar', carpeta, inspeccion),
+  estadilloEsperaCancelar: () => call('estadillo_espera_cancelar'),
+  estadilloEsperaEstado: () => call('estadillo_espera_estado'),
   // Apaga o reinicia el EQUIPO (la Pi), no la app. `modo` in {poweroff,
   // reboot}; el backend valida y no necesita sudo (polkit).
   sistemaApagar: (modo) => call('sistema_apagar', modo),

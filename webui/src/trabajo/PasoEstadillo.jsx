@@ -1,14 +1,21 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, onCloud } from '../bridge'
 import EstadilloField from '../EstadilloField'
+import EsperaEstadillo from './EsperaEstadillo'
 
 // Estadillo → ubicación canónica del bucket: acción propia, no depende de
 // haber organizado ni de la carpeta a subir de arriba. Preview obligatorio
 // (`estadCheck`) antes de poder subir: el resumen se invalida en cuanto
 // cambia la lista de ficheros, para no subir con un resumen que ya no
 // corresponde a la selección.
-export default function PasoEstadillo({ prefijo, carpeta, disabled, onEstado }) {
+export default function PasoEstadillo({ prefijo, carpeta, inspeccion, disabled, onEstado }) {
   const [estadRutas, setEstadRutas] = useState([])
+  // Modo «Recibir del portátil»: sustituye la selección manual
+  // (`EstadilloField`) por la pantalla de espera (`EsperaEstadillo`) mientras
+  // dura. Al llegar el estadillo, `EsperaEstadillo` avisa con las rutas y
+  // este paso vuelve a modo normal, ya con `estadRutas` rellenas — de ahí en
+  // adelante sigue el mismo camino de validación que un CSV elegido a mano.
+  const [esperando, setEsperando] = useState(false)
   const [estadCheck, setEstadCheck] = useState(null) // null | {ok, error, vuelos_detectados, filas_con_problemas}
   const [estadComprobando, setEstadComprobando] = useState(false)
   // `estadSubiendo` es la única guarda de doble-click: `estadillo_subir` en
@@ -102,6 +109,9 @@ export default function PasoEstadillo({ prefijo, carpeta, disabled, onEstado }) 
     prefijoAnteriorRef.current = prefijo
     cambiarEstadRutas([])
     setOmitirEstadillo(false)
+    // Cambiar de inspección deja sin sentido una espera en curso: era para
+    // la inspección anterior. `EsperaEstadillo` cancela sola al desmontarse.
+    setEsperando(false)
     // `estadPrevio` es de la inspección ANTERIOR hasta que resuelva el fetch
     // de abajo. Sin limpiarlo aquí, el efecto de auto-marcado corre en este
     // mismo flush (reacciona a `prefijo`), pisa el `false` de arriba con el
@@ -341,6 +351,24 @@ export default function PasoEstadillo({ prefijo, carpeta, disabled, onEstado }) 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [estadRutas, estadCheck, estadSubiendo, omitirEstadillo, prefijo, onEstado])
 
+  if (esperando) {
+    return (
+      <div className="field">
+        <span className="field-label">Estadillo (ubicación canónica del bucket)</span>
+        <EsperaEstadillo
+          carpeta={carpeta}
+          inspeccion={inspeccion}
+          disabled={disabled}
+          onRecibido={(rutas) => {
+            setEsperando(false)
+            cambiarEstadRutas(rutas)
+          }}
+          onCancelar={() => setEsperando(false)}
+        />
+      </div>
+    )
+  }
+
   return (
     <div className="field">
       <span className="field-label">Estadillo (ubicación canónica del bucket)</span>
@@ -349,6 +377,14 @@ export default function PasoEstadillo({ prefijo, carpeta, disabled, onEstado }) 
         onChange={cambiarEstadRutas}
         disabled={disabled || estadSubiendo || omitirEstadillo}
       />
+      <button
+        type="button"
+        className="btn-ghost btn-recibir-estadillo"
+        disabled={disabled || estadSubiendo || omitirEstadillo}
+        onClick={() => setEsperando(true)}
+      >
+        Recibir del portátil
+      </button>
       <label className="check">
         <input
           type="checkbox"

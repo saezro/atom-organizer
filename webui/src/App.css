@@ -751,6 +751,192 @@ select.glass-input option {
 .field-hint.hint-warn {
   color: #f0b866;
 }
+/* Pantalla «Esperando estadillo» (EsperaEstadillo): modo «Recibir del
+   portátil» de PasoEstadillo. Tres estados por color (amarillo/verde/rojo,
+   `data-fase`), pantalla oscura, tipografía monoespaciada para los datos que
+   se leen de un vistazo (contador, IPs, horas). */
+.espera-estadillo {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+  padding: 1.5rem 1rem;
+  border-radius: var(--radio);
+  background: rgba(255, 255, 255, 0.03);
+  border: 0.0625rem solid rgba(255, 255, 255, 0.12);
+  text-align: center;
+}
+.espera-estadillo-esperando {
+  border-color: rgba(250, 204, 21, 0.4);
+  box-shadow: 0 0 1.5rem rgba(250, 204, 21, 0.08);
+}
+.espera-estadillo-conectado {
+  border-color: rgba(238, 118, 60, 0.5);
+  box-shadow: 0 0 1.5rem rgba(238, 118, 60, 0.12);
+  color: #ee763c;
+}
+.espera-estadillo-recibiendo {
+  border-color: rgba(238, 118, 60, 0.5);
+  box-shadow: 0 0 1.5rem rgba(238, 118, 60, 0.12);
+  color: #ee763c;
+}
+.espera-estadillo-recibido_ok {
+  border-color: rgba(34, 197, 94, 0.5);
+  box-shadow: 0 0 1.5rem rgba(34, 197, 94, 0.12);
+  color: #22c55e;
+}
+.espera-estadillo-rechazado {
+  border-color: rgba(239, 68, 68, 0.5);
+  box-shadow: 0 0 1.5rem rgba(239, 68, 68, 0.12);
+  color: #ef4444;
+}
+.espera-estadillo-caducado {
+  border-color: rgba(148, 163, 184, 0.5);
+  box-shadow: 0 0 1.5rem rgba(148, 163, 184, 0.12);
+  color: #94a3b8;
+}
+.espera-estadillo-inactivo {
+  border-color: rgba(148, 163, 184, 0.3);
+  color: #94a3b8;
+}
+.espera-titulo {
+  font-size: 1.15rem;
+  font-weight: 700;
+  color: var(--text);
+}
+.espera-estadillo-esperando .espera-titulo {
+  color: #facc15;
+}
+.espera-spinner {
+  animation: espera-spinner-giro 0.9s linear infinite;
+}
+@keyframes espera-spinner-giro {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .espera-spinner {
+    animation: none;
+  }
+}
+/* Registro de actividad: últimos eventos del backend, el más reciente
+   arriba, legible a distancia pero sin competir con la cabecera de fase. */
+.espera-registro {
+  width: 100%;
+  margin-top: 0.75rem;
+  padding-top: 0.6rem;
+  border-top: 0.0625rem solid rgba(255, 255, 255, 0.1);
+  text-align: left;
+}
+.espera-registro-titulo {
+  display: block;
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted, #8b93a1);
+  margin-bottom: 0.3rem;
+}
+.espera-registro ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+.espera-registro-linea {
+  display: flex;
+  gap: 0.5rem;
+  font-size: 0.78rem;
+  color: var(--text);
+}
+.espera-registro-linea .espera-mono {
+  color: var(--muted, #8b93a1);
+}
+.espera-mono {
+  font-family: ui-monospace, 'SF Mono', 'Cascadia Mono', 'Consolas', monospace;
+}
+.espera-contador {
+  font-size: 1.6rem;
+  font-weight: 700;
+  color: #facc15;
+  letter-spacing: 0.05em;
+}
+/* Direcciones (`http://organizer.local`, `http://<ip>`): una por línea,
+   grandes y legibles — es lo que el operador tiene que teclear a mano en el
+   portátil si `organizer.local` no resuelve en esa red. */
+.espera-direcciones {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin-top: 0.4rem;
+}
+.espera-direccion {
+  font-size: 1.1rem;
+  font-weight: 600;
+  color: var(--text);
+}
+.espera-errores {
+  margin-top: 0.4rem;
+}
+.espera-recibido-detalle {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.2rem 0.75rem;
+  margin: 0.4rem 0 0;
+  font-size: 0.9rem;
+  color: var(--text);
+  text-align: left;
+}
+.espera-recibido-detalle dt {
+  color: var(--muted);
+}
+.espera-acciones {
+  display: flex;
+  gap: 0.75rem;
+  margin-top: 0.6rem;
+}
+/* Radar: anillo pulsante + punto central, señal de "esperando" sin depender
+   solo del color (accesible a daltonismo). */
+.espera-radar {
+  position: relative;
+  width: 3.5rem;
+  height: 3.5rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.espera-radar-anillo {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 0.125rem solid #facc15;
+  animation: espera-radar-pulso 1.8s ease-out infinite;
+}
+.espera-radar-punto {
+  width: 0.75rem;
+  height: 0.75rem;
+  border-radius: 50%;
+  background: #facc15;
+}
+@keyframes espera-radar-pulso {
+  0% {
+    transform: scale(0.4);
+    opacity: 0.9;
+  }
+  100% {
+    transform: scale(1.6);
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .espera-radar-anillo {
+    animation: none;
+    opacity: 0.6;
+  }
+}
 /* Acción secundaria dentro de una línea de ayuda («Comprobar de nuevo»). Es un
    <button> de verdad, no un <a href="#">: hereda el color del hint para no
    competir con la acción principal, pero sigue siendo enfocable con teclado. */
