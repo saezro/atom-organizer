@@ -1,0 +1,12 @@
+[Unit]
+Description=Redirige :80 al servidor del Organizer (:8765) para el portal cautivo
+After=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'iptables -t nat -C PREROUTING -i wlan0 -p tcp --dport 80 -j REDIRECT --to-ports 8765 2>/dev/null || iptables -t nat -A PREROUTING -i wlan0 -p tcp --dport 80 -j REDIRECT --to-ports 8765'
+ExecStop=/bin/sh -c 'iptables -t nat -D PREROUTING -i wlan0 -p tcp --dport 80 -j REDIRECT --to-ports 8765 2>/dev/null || true'
+
+[Install]
+WantedBy=multi-user.target
