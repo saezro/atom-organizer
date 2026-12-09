@@ -1,0 +1,13 @@
+#!/bin/sh
+# Si el cliente Netbird está "active" pero fuera de la mesh (típico tras el arranque:
+# sube antes de DHCP/NTP), lo reconecta con down/up (no requiere sudo).
+LOG=$HOME/.local/state/netbird-watchdog.log
+ok=$(netbird status --json 2>/dev/null | python3 -c "import json,sys
+try:
+  d=json.load(sys.stdin)
+  print(int(d[\"management\"][\"connected\"] and d[\"signal\"][\"connected\"] and bool(d.get(\"netbirdIp\"))))
+except Exception: print(0)")
+[ "$ok" = 1 ] && exit 0
+echo "$(date -Is) fuera de la mesh -> netbird down/up" >> "$LOG"
+netbird down >> "$LOG" 2>&1; sleep 3; netbird up >> "$LOG" 2>&1
+echo "$(date -Is) up rc=$?" >> "$LOG"

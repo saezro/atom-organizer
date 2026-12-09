@@ -1,0 +1,2 @@
+# Monta cualquier particion USB en /media/pi/<ETIQUETA> al enchufarla.
+ACTION=="add", SUBSYSTEM=="block", SUBSYSTEMS=="usb", ENV{DEVTYPE}=="partition", RUN{program}+="/usr/local/bin/automontar-usb.sh $devnode"

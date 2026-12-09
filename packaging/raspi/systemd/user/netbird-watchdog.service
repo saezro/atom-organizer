@@ -1,0 +1,5 @@
+[Unit]
+Description=Reconecta Netbird si queda fuera de la mesh
+[Service]
+Type=oneshot
+ExecStart=%h/bin/netbird-watchdog

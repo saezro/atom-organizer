@@ -1,0 +1,19 @@
+[Unit]
+Description=Bot de Telegram Raspberry Pi
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+User=pi
+EnvironmentFile=/etc/telegram-bot.env
+WorkingDirectory=/home/pi/
+
+ExecStart=/usr/bin/python3 /home/pi/bot.py
+
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

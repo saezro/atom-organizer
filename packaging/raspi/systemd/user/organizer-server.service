@@ -1,0 +1,13 @@
+[Unit]
+Description=ATOM Organizer - servidor webui local (127.0.0.1:8765)
+
+[Service]
+Type=simple
+WorkingDirectory=/home/pi/organizer
+ExecStartPre=-/bin/sh -c 'for i in $(seq 1 30); do getent hosts oauth2.googleapis.com >/dev/null && exit 0; sleep 1; done; exit 0'
+ExecStart=/home/pi/venv-test/bin/python app_webview.py --server --host 0.0.0.0 --port 8765
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

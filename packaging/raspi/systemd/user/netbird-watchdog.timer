@@ -1,0 +1,7 @@
+[Unit]
+Description=Watchdog Netbird cada 2 min (desde 60 s tras arrancar)
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=2min
+[Install]
+WantedBy=timers.target

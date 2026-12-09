@@ -1,0 +1,13 @@
+[Unit]
+Description=Tunel reverso SSH a atom-dev-nl (puerto 2223 -> Pi:22)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ssh -N -T   -o ExitOnForwardFailure=yes   -o ServerAliveInterval=30   -o ServerAliveCountMax=3   -o StrictHostKeyChecking=accept-new   -o BatchMode=yes   -i /home/pi/.ssh/id_ed25519   -R 2223:localhost:22 rodrigo_saez@34.12.243.200
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

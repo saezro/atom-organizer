@@ -1,0 +1,13 @@
+[Unit]
+Description=Mantiene el kiosko ATOM Organizer siempre en primer plano
+After=organizer-kiosk.service
+Wants=organizer-kiosk.service
+
+[Service]
+Type=simple
+ExecStart=/home/pi/kiosk_guard.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

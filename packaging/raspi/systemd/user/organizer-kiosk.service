@@ -1,0 +1,27 @@
+[Unit]
+Description=ATOM Organizer - kiosk Chromium 480x320
+Requires=organizer-server.service
+After=organizer-server.service
+
+[Service]
+Type=simple
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=/home/pi/.Xauthority
+# esperar a que X este arriba y a que el servidor acepte conexiones
+ExecStartPre=-/bin/sh -c 'pgrep -f "[u]ser-data-dir=/home/pi/.config/organizer-kiosk" >/dev/null || rm -f /home/pi/.config/organizer-kiosk/SingletonLock /home/pi/.config/organizer-kiosk/SingletonSocket /home/pi/.config/organizer-kiosk/SingletonCookie'
+ExecStartPre=/bin/bash -c 'for i in $(seq 1 90); do /usr/bin/xset q >/dev/null 2>&1 && break; sleep 1; done; for i in $(seq 1 90); do (echo >/dev/tcp/127.0.0.1/8765) >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1'
+# la pantalla del kiosk no se apaga nunca
+ExecStartPre=/bin/bash -c '/usr/bin/xset -dpms; /usr/bin/xset s off; /usr/bin/xset s noblank'
+ExecStart=/usr/bin/chromium --kiosk --app=http://127.0.0.1:8765/ \
+  --password-store=basic --use-mock-keychain \
+  --disable-gpu --enable-unsafe-swiftshader \
+  --force-device-scale-factor=1 --noerrdialogs --disable-infobars \
+  --no-first-run --hide-scrollbars \
+  --user-data-dir=/home/pi/.config/organizer-kiosk
+# con --app la ventana sale de 500px de ancho; forzarla a los 480x320 del panel
+ExecStartPost=/bin/bash -c 'for i in $(seq 1 30); do wid=$(/usr/bin/xdotool search --onlyvisible --class chromium 2>/dev/null | head -1); if [ -n "$wid" ]; then sleep 1; /usr/bin/xdotool windowsize "$wid" 480 320; break; fi; sleep 1; done; true'
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
