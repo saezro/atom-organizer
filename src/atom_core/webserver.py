@@ -50,6 +50,7 @@ METODOS_EXPUESTOS = frozenset({
     "inspeccion_sugerir",
     "run_organize", "run_task", "run_cancelar",
     "cola_listar", "cola_encolar", "cola_quitar", "cola_reintentar", "cola_reanudar",
+    "proceso_actual", "cola_subidas_quitar", "cola_subidas_reintentar",
     "sistema_apagar",
     "red_listar", "red_conectar", "red_conexion",
     "red_ap_estado", "red_ap_activar", "red_ap_desactivar",

@@ -433,6 +433,9 @@ export default function PanelResultado({ carpeta, inspeccionId, ready, variante 
   const nUrg = urg ? urg.pendientes + urg.distintos : 0
   const sinClas = sinClasDestino ?? resumen?.sin_clasificar_lista ?? []
   const nSin = sinClas.length
+  // Resultado de la última pasada NO ok (sin clasificar, PB/CSV que faltan, fallidas...): nunca «completado».
+  const incompleto = Boolean(resumen && !subiendo && resumen.ok === false && !resumen.cancelled)
+  const motivoIncompleto = resumen?.motivo || ''
   const todoSubido = Boolean(urg && rest) && nUrg === 0 && nResto === 0 && nSin === 0
   const restoEnCola = subiendo && hayResto && encadenar && modo === 'urgencia' && estado?.modo !== 'normal'
   const card = resumen ? resumenMetricas(resumen.metricas) : null
@@ -525,7 +528,7 @@ export default function PanelResultado({ carpeta, inspeccionId, ready, variante 
           <span className="sub-estado-sub">Existen con otro contenido; no se pisan.</span>
         </div>
       </div>
-      {nSin > 0 && (
+      {nSin > 0 && !(incompleto && resumen.sin_clasificar_lista?.length) && (
         <div className="field-hint hint-warn sub-sin-clasificar" role="alert">
           <strong>{miles(nSin)} fichero(s) sin clasificar, no se subirán</strong>
           <details>
@@ -646,6 +649,42 @@ export default function PanelResultado({ carpeta, inspeccionId, ready, variante 
         </section>
       )}
 
+      {incompleto && (
+        <div className="field-hint hint-warn sub-incompleto" role="alert" data-testid="sub-incompleto">
+          <strong>Incompleto</strong>{motivoIncompleto ? `: ${motivoIncompleto}` : ': la subida no terminó bien.'}
+          {resumen.manifiesto_error && <span className="sub-incompleto-lista">{resumen.manifiesto_error}</span>}
+          {resumen.pbs_faltantes?.length > 0 && (
+            <span className="sub-incompleto-lista" data-testid="incompleto-pbs">PB que faltan en la subida: {resumen.pbs_faltantes.join(', ')}</span>
+          )}
+          {resumen.csv_faltantes?.length > 0 && (
+            <span className="sub-incompleto-lista" data-testid="incompleto-csv">Vuelos sin CSV meta/location en el bucket: {resumen.csv_faltantes.join(', ')}</span>
+          )}
+          {Object.keys(resumen.csv_nombre_invalido || {}).length > 0 && (
+            <span className="sub-incompleto-lista" data-testid="incompleto-csv-nombre">
+              CSV con nombre que la Suite no reconoce: {Object.entries(resumen.csv_nombre_invalido).map(([v, ns]) => `${v} (${ns.join(', ')})`).join('; ')}
+            </span>
+          )}
+          {resumen.pb_sin_vuelo?.length > 0 && (
+            <span className="sub-incompleto-lista" data-testid="incompleto-sin-vuelo">
+              {resumen.pb_sin_vuelo.map((pb) => `${pb} sin vuelo en el manifiesto: no se puede verificar su CSV`).join('. ')}
+            </span>
+          )}
+          {resumen.sin_terminar?.n > 0 && (
+            <span className="sub-incompleto-lista" data-testid="incompleto-sin-terminar">
+              {miles(resumen.sin_terminar.n)} imágenes sin terminar de organizar{resumen.sin_terminar.pbs?.length > 0 ? `: ${resumen.sin_terminar.pbs.join(', ')}` : ''}
+            </span>
+          )}
+          {resumen.sin_clasificar_lista?.length > 0 && (
+            <details open>
+              <summary>{miles(resumen.sin_clasificar_lista.length)} fichero(s) sin clasificar, no subidos</summary>
+              <ul>
+                {resumen.sin_clasificar_lista.map((x) => <li key={x.ruta}>{x.ruta} — {x.motivo}</li>)}
+              </ul>
+            </details>
+          )}
+        </div>
+      )}
+
       {card && (
         <section className="sub-resumen" role="group" aria-label="Resumen de la subida">
           <span className="sub-resumen-etq">Resumen</span>
@@ -705,7 +744,9 @@ export default function PanelResultado({ carpeta, inspeccionId, ready, variante 
       )}
       {(resumen?.avisos || []).map((a) => <span key={a} className="field-hint hint-warn">{a}</span>)}
       {aviso && <span className="field-hint hint-warn">{aviso}</span>}
-      {error && <span className="field-hint hint-warn" role="alert">{error}</span>}
+      {error && !(incompleto && motivoIncompleto && error.includes(motivoIncompleto)) && (
+        <span className="field-hint hint-warn" role="alert">{error}</span>
+      )}
     </div>
   )
 }

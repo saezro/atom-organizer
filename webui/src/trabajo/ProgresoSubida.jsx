@@ -171,13 +171,17 @@ export default function ProgresoSubida({
   // --- anillo y cabecera ---
   const preparando = !fin && (traza.cur <= 2)
   const ok = fin === 'ok' && nSin === 0 && !fases.some((f) => f.estado === 'error')
-  const pctMostrar = fin === 'ok' ? 100 : Math.max(0, Math.min(100, pct))
+  // Con `ok=false` (sin clasificar, PB o CSV que faltan, fallidas...) NUNCA se enseña 100 %: la barra
+  // llena es «todo subido y comprobado», y esto no lo está.
+  const incompleto = Boolean(fin && fin !== 'ok' && fin !== 'cancelado' && resumen && resumen.ok === false)
+  const pctMostrar = fin === 'ok' ? 100 : Math.max(0, Math.min(fin ? 99 : 100, pct))
   const colorAnillo = fin ? (ok ? COL.done : fin === 'cancelado' ? COL.skipped : COL.error) : COL.running
   const nuevos = card?.subidos ?? null
   let titulo
   if (!fin) titulo = actual ? actual.label : 'Subiendo'
   else if (fin === 'cancelado') titulo = 'Subida cancelada'
   else if (fin === 'error' && !resumen) titulo = 'La subida se ha interrumpido'
+  else if (incompleto) titulo = 'Incompleto'
   else if (fin === 'error') titulo = 'Subida con problemas'
   else if (nSin > 0) titulo = 'Subida incompleta: hay ficheros sin clasificar'
   else if (!ok) titulo = 'Subida con problemas'
@@ -246,7 +250,8 @@ export default function ProgresoSubida({
         <div className="pu-titulos">
           <strong className={`pu-titulo${fin ? (ok ? ' pu-titulo-ok' : fin === 'cancelado' ? ' pu-titulo-skipped' : ' pu-titulo-error') : ''}`} aria-live="polite">{titulo}</strong>
           {!fin && ultimo && <span className="pu-sub">{textoSub(ultimo)}</span>}
-          {fin && error && <span className="pu-sub pu-sub-error">{error}</span>}
+          {incompleto && resumen.motivo && <span className="pu-sub pu-sub-error" data-testid="pu-motivo">{resumen.motivo}</span>}
+          {fin && error && !(incompleto && resumen.motivo && error.includes(resumen.motivo)) && <span className="pu-sub pu-sub-error">{error}</span>}
         </div>
       </div>
 

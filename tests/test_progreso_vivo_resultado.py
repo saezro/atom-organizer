@@ -70,7 +70,7 @@ class _ProvConListado(ProveedorFalso):
 
 def test_subir_resultado_emite_listado_y_por_pb(tmp_path, gcs):  # noqa: F811
     destino = _arbol(tmp_path, {
-        "TERMICA/PB1/V1/A_T.tiff": b"aa", "TERMICA/PB2/V1/B_T.tiff": b"bbb", "CSVs/V1_meta.csv": b"m",
+        "TERMICA/PB1/V1/A_T.tiff": b"aa", "TERMICA/PB2/V1/B_T.tiff": b"bbb", "CSVs/PB1_V1_meta.csv": b"m", "CSVs/PB2_V1_meta.csv": b"n",
     })
     eventos = []
     r = sr.subir_resultado(destino, 7, sr.MODO_NORMAL, auth=None, proveedor=_ProvConListado(),
@@ -81,4 +81,4 @@ def test_subir_resultado_emite_listado_y_por_pb(tmp_path, gcs):  # noqa: F811
     ult = eventos[-1]["por_pb"]
     assert {g["pb"] for g in ult} == {"PB1", "PB2", "General"}
     assert all(g["terminado"] and g["ficheros_hechos"] == g["ficheros_total"] for g in ult)
-    assert sum(g["bytes_done"] for g in ult) == 6
+    assert sum(g["bytes_done"] for g in ult) == 7

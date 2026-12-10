@@ -53,15 +53,16 @@ def _incompleta(n=3):
                                faltantes=[(f"P/{i}.jpg", "no esta en el bucket") for i in range(n)])
 
 
-def test_incompleta_sigue_en_cola_con_intentos_y_tope_de_3(monkeypatch, tmp_path):
+def test_incompleta_sigue_en_cola_con_intentos_y_tope_de_3_sin_descartarse(monkeypatch, tmp_path):
     api, rep, errores = _api(monkeypatch, tmp_path, _incompleta())
     _lanzar(api, tmp_path)
     jobs = cola.pendientes()
     assert len(jobs) == 1 and jobs[0]["intentos"] == 1 and "3 objetos sin subir" in jobs[0]["ultimo_error"]
     _lanzar(api, tmp_path)
     assert cola.pendientes()[0]["intentos"] == 2
-    _lanzar(api, tmp_path)   # tercer intento: sale de la cola
-    assert cola.pendientes() == []
+    _lanzar(api, tmp_path)   # tercer intento: tope, PERO no está OK -> se queda en la cola (agotado)
+    job = cola.pendientes()[0]
+    assert job["intentos"] == 3 and "3 objetos sin subir" in job["ultimo_error"]
     assert "subida incompleta tras 3 intentos: 3 objetos sin subir" in errores[-1]
     fines = [c[1] for c in rep.llamadas if c[0] == "fin"]
     assert len(fines) == 3 and all(f["ok"] is False for f in fines)
@@ -87,18 +88,19 @@ def test_no_verificado_por_red_sigue_en_cola(monkeypatch, tmp_path):
     assert [c[1] for c in rep.llamadas if c[0] == "fin"][0]["ok"] is False
 
 
-def test_truncado_no_ok_warning_y_sin_reencolar(monkeypatch, tmp_path, caplog):
+def test_truncado_no_ok_warning_y_queda_agotado_en_cola(monkeypatch, tmp_path, caplog):
     api, rep, errores = _api(monkeypatch, tmp_path,
                              sr.ResumenResultado(modo=sr.MODO_URGENCIA, prefijo="P/", truncado=True))
     with caplog.at_level("WARNING"):
         _lanzar(api, tmp_path)
-    assert cola.pendientes() == []
+    jobs = cola.pendientes()   # no está OK: no se descarta, pero no se reintenta solo
+    assert len(jobs) == 1 and jobs[0]["intentos"] >= aw.MAX_INTENTOS_RESULTADO and "truncado" in jobs[0]["ultimo_error"]
     assert errores and "truncado" in errores[-1]
     assert any("truncado" in r.getMessage() for r in caplog.records if r.levelname == "WARNING")
     assert [c[1] for c in rep.llamadas if c[0] == "fin"][0]["ok"] is False
 
 
-def test_truncado_descarta_job_que_ya_estaba_en_cola(monkeypatch, tmp_path):
+def test_truncado_deja_agotado_el_job_que_ya_estaba_en_cola(monkeypatch, tmp_path):
     api, rep, errores = _api(monkeypatch, tmp_path,
                              sr.ResumenResultado(modo=sr.MODO_URGENCIA, prefijo="P/", truncado=True))
     carpeta = tmp_path / "salida"
@@ -106,7 +108,9 @@ def test_truncado_descarta_job_que_ya_estaba_en_cola(monkeypatch, tmp_path):
     cola.encolar(str(carpeta), "@resultado", 7, tipo=cola.TIPO_RESULTADO)
     assert len(cola.pendientes()) == 1
     _lanzar(api, tmp_path)
-    assert cola.pendientes() == [] and errores and "truncado" in errores[-1]
+    jobs = cola.pendientes()
+    assert len(jobs) == 1 and jobs[0]["intentos"] >= aw.MAX_INTENTOS_RESULTADO
+    assert errores and "truncado" in errores[-1]
 
 
 def test_drenar_no_cuenta_intento_si_ya_hay_subida_en_curso(monkeypatch, tmp_path):
@@ -123,17 +127,19 @@ def test_drenar_no_cuenta_intento_si_ya_hay_subida_en_curso(monkeypatch, tmp_pat
     assert len(jobs) == 1 and jobs[0]["intentos"] == 0
 
 
-def test_cancelado_por_usuario_descarta_job_de_la_cola(monkeypatch, tmp_path):
+def test_cancelado_por_usuario_deja_el_job_agotado_en_la_cola(monkeypatch, tmp_path):
     api, _rep, _e = _api(monkeypatch, tmp_path,
                          sr.ResumenResultado(modo=sr.MODO_URGENCIA, prefijo="P/", cancelado=True))
     carpeta = tmp_path / "salida"
     carpeta.mkdir()
     cola.encolar(str(carpeta), "@resultado", 7, tipo=cola.TIPO_RESULTADO)
     _lanzar(api, tmp_path)
-    assert cola.pendientes() == []
+    jobs = cola.pendientes()
+    assert len(jobs) == 1 and jobs[0]["intentos"] >= aw.MAX_INTENTOS_RESULTADO
+    assert "Cancelada" in jobs[0]["ultimo_error"]
 
 
-def test_fallidas_sin_faltantes_suman_intento_y_descartan_al_tope(monkeypatch, tmp_path):
+def test_fallidas_sin_faltantes_suman_intento_y_al_tope_quedan_agotadas(monkeypatch, tmp_path):
     res = sr.ResumenResultado(modo=sr.MODO_URGENCIA, prefijo="P/", fallidas=[("P/a.jpg", "boom")])
     api, _rep, errores = _api(monkeypatch, tmp_path, res)
     _lanzar(api, tmp_path)
@@ -142,7 +148,7 @@ def test_fallidas_sin_faltantes_suman_intento_y_descartan_al_tope(monkeypatch, t
     _lanzar(api, tmp_path)
     assert cola.pendientes()[0]["intentos"] == 2
     _lanzar(api, tmp_path)
-    assert cola.pendientes() == []
+    assert len(cola.pendientes()) == 1 and cola.pendientes()[0]["intentos"] == 3
     assert "subida incompleta tras 3 intentos" in errores[-1]
 
 
@@ -164,11 +170,13 @@ def test_drenar_busy_no_cuenta_intento(monkeypatch, tmp_path):
     assert len(jobs) == 1 and jobs[0]["intentos"] == 0
 
 
-def test_drenar_otro_rechazo_descarta_al_tope(monkeypatch, tmp_path):
+def test_drenar_otro_rechazo_no_descarta_al_tope_y_deja_de_relanzar(monkeypatch, tmp_path):
     api = _drenar_api(monkeypatch, tmp_path, {"started": False, "reason": "La carpeta de salida no existe."})
     api.cloud_drenar()
     assert cola.pendientes()[0]["intentos"] == 1
     api.cloud_drenar()
     assert cola.pendientes()[0]["intentos"] == 2
     api.cloud_drenar()
-    assert cola.pendientes() == []
+    assert cola.pendientes()[0]["intentos"] == 3   # agotado: sigue en la cola, visible
+    api.cloud_drenar()
+    assert cola.pendientes()[0]["intentos"] == 3   # y ya no se relanza solo

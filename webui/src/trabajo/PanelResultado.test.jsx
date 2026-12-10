@@ -424,6 +424,45 @@ describe('resumenMetricas', () => {
     expect(await screen.findByText(/Subida incompleta: hay ficheros sin clasificar/)).toBeInTheDocument()
   })
 
+  it('ok=false (PB y CSV que faltan, sin clasificar): «Incompleto» + motivo + lista, nunca «100 %» ni «completa»', async () => {
+    render(<PanelResultado carpeta="/salida" inspeccionId={7} ready />)
+    await waitFor(() => expect(api.resultadoCredencial).toHaveBeenCalled())
+    emitir({ kind: 'start', modo: 'normal', resto: false })
+    emitir({ kind: 'estado', modo: 'normal', fase: 'verificando', etapa: 'verificando', bytes_done: 100, bytes_total: 100,
+      urgentes: { hechos: 5, total: 5 }, resto: { hechos: 5, total: 5 }, por_pb: [] })
+    const motivo = '1 fichero sin clasificar, no subido (RGB_Extra/X.JPG: carpeta RGB_Extra/ no reconocida). Faltan PB detectados al organizar que no están en la subida: PB7.'
+    emitir({ kind: 'done', ok: false, estado: 'incompleta', motivo, modo: 'normal', continua: false,
+      urgentes: { hechos: 5, total: 5 }, resto: { hechos: 5, total: 5 }, conflictos: [], fallidas: [], avisos: [],
+      pbs_faltantes: ['PB7'], csv_faltantes: ['PB2_V1'], manifiesto_error: '',
+      sin_clasificar: 1, sin_clasificar_lista: [{ ruta: 'RGB_Extra/X.JPG', motivo: 'carpeta RGB_Extra/ no reconocida' }] })
+    const caja = await screen.findByTestId('sub-incompleto')
+    expect(caja).toHaveTextContent('Incompleto')
+    expect(caja).toHaveTextContent('1 fichero sin clasificar, no subido')
+    expect(screen.getByTestId('incompleto-pbs')).toHaveTextContent('PB7')
+    expect(screen.getByTestId('incompleto-csv')).toHaveTextContent('PB2_V1')
+    expect(caja).toHaveTextContent('RGB_Extra/X.JPG — carpeta RGB_Extra/ no reconocida')
+    expect(screen.getByRole('progressbar', { name: 'Progreso de la subida' })).toHaveAttribute('aria-valuenow', '99')
+    expect(screen.queryByText('Subida completa')).toBeNull()
+    expect(screen.queryByText('Todo ya estaba en el bucket')).toBeNull()
+    expect(document.body.textContent).not.toMatch(/100 ?%/)
+    expect(screen.getByTestId('pu-motivo')).toHaveTextContent('Faltan PB detectados')
+  })
+
+  it('CSV con nombre inválido, PB sin vuelo y filas sin terminar: listas propias, sin duplicar en «sin CSV»', async () => {
+    render(<PanelResultado carpeta="/salida" inspeccionId={7} ready />)
+    await waitFor(() => expect(api.resultadoCredencial).toHaveBeenCalled())
+    emitir({ kind: 'start', modo: 'normal', resto: false })
+    emitir({ kind: 'done', ok: false, estado: 'incompleta', motivo: 'x', modo: 'normal', continua: false,
+      urgentes: { hechos: 5, total: 5 }, resto: { hechos: 5, total: 5 }, conflictos: [], fallidas: [], avisos: [],
+      pbs_faltantes: [], csv_faltantes: ['PB3_V1'], csv_nombre_invalido: { PB1_V1: ['PB1_V1_2025_meta.csv'] },
+      pb_sin_vuelo: ['PB4'], sin_terminar: { n: 2, pbs: ['PB5'] }, manifiesto_error: '', sin_clasificar: 0, sin_clasificar_lista: [] })
+    expect(await screen.findByTestId('incompleto-csv-nombre')).toHaveTextContent('CSV con nombre que la Suite no reconoce: PB1_V1 (PB1_V1_2025_meta.csv)')
+    expect(screen.getByTestId('incompleto-csv')).not.toHaveTextContent('PB1_V1')
+    expect(screen.getByTestId('incompleto-csv')).toHaveTextContent('PB3_V1')
+    expect(screen.getByTestId('incompleto-sin-vuelo')).toHaveTextContent('PB4 sin vuelo en el manifiesto: no se puede verificar su CSV')
+    expect(screen.getByTestId('incompleto-sin-terminar')).toHaveTextContent('2 imágenes sin terminar de organizar: PB5')
+  })
+
   it('casilla «Al terminar, subir el resto»: marcada, se envía y se puede quitar en curso', async () => {
     const g = { total: 5, en_bucket: 0, pendientes: 5, distintos: 0, bytes_pendientes: 10, bytes_total: 10 }
     api.resultadoInspeccionarDestino.mockResolvedValue({ existe: false, n_objetos: 0, bytes: 0, sobrescribe: [], detalle: '',

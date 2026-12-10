@@ -190,6 +190,13 @@ def test_timeout_5xx_y_authError_por_red_se_encolan(api, monkeypatch, tmp_path, 
     assert len(cola_subidas.pendientes()) == 1
 
 
+
+def _assert_en_cola_sin_reintento():
+    """Un resultado que no terminó OK NO se descarta de la cola, pero tampoco se reintenta solo."""
+    jobs = cola_subidas.pendientes()
+    assert len(jobs) == 1 and jobs[0]["intentos"] >= aw.MAX_INTENTOS_RESULTADO and jobs[0]["ultimo_error"]
+
+
 @pytest.mark.parametrize("code", [401, 403])
 def test_401_403_no_se_encolan_y_piden_sesion(api, monkeypatch, tmp_path, sin_ciclo, code):
     def falla(*a, **k):
@@ -198,7 +205,7 @@ def test_401_403_no_se_encolan_y_piden_sesion(api, monkeypatch, tmp_path, sin_ci
     api.resultado_subir(str(tmp_path), 7, "urgencia", True)
     err = [e for e in api.eventos if e["kind"] == "error"]
     assert err and "Sesión caducada" in err[0]["text"] and "Inicia sesión" in err[0]["text"]
-    assert cola_subidas.pendientes() == []
+    _assert_en_cola_sin_reintento()
     assert api._sin_conexion() is False and sin_ciclo == []
     assert api._credencial.actual()["estado"] == "sin-credencial"
 
@@ -237,7 +244,7 @@ def test_error_de_auth_sin_red_ni_codigo_tampoco_se_encola(api, monkeypatch, tmp
         raise AuthError("Planta no encontrada")
     monkeypatch.setattr(sr, "subir_resultado", falla)
     api.resultado_subir(str(tmp_path), 7, "urgencia", True)
-    assert cola_subidas.pendientes() == []
+    _assert_en_cola_sin_reintento()
 
 
 def test_subida_ok_descarta_el_job_encolado(api, monkeypatch, tmp_path):
@@ -253,7 +260,7 @@ def test_error_de_modo_google_es_visible_no_silencioso(api, monkeypatch, tmp_pat
     monkeypatch.setattr(sr, "subir_resultado", no_pwd)
     api.resultado_subir(str(tmp_path), 7)
     assert any(e["kind"] == "error" and "usuario y contraseña" in e["text"] for e in api.eventos)
-    assert cola_subidas.pendientes() == []  # un error de modo no se reintenta solo
+    _assert_en_cola_sin_reintento()  # un error de modo no se reintenta solo
 
 
 def test_cancelar_activa_la_bandera(api):
@@ -306,7 +313,7 @@ def test_oserror_local_no_se_encola_y_es_visible(api, monkeypatch, tmp_path):
     monkeypatch.setattr(sr, "subir_resultado", falla)
     api.resultado_subir(str(tmp_path), 7)
     assert any(e["kind"] == "error" and "FileNotFoundError" in e["text"] for e in api.eventos)
-    assert cola_subidas.pendientes() == []
+    _assert_en_cola_sin_reintento()
     assert api._subiendo_resultado is False
 
 
@@ -685,6 +692,6 @@ def test_401_403_como_motivo_no_se_encola_y_pide_sesion(api, monkeypatch, tmp_pa
     api.resultado_subir(str(tmp_path), 7, "urgencia", False)
     err = [e for e in api.eventos if e["kind"] == "error"]
     assert err and "Inicia sesión" in err[0]["text"]
-    assert cola_subidas.pendientes() == []
+    _assert_en_cola_sin_reintento()
     assert api._sin_conexion() is False and sin_ciclo == []
     assert api._credencial.actual()["estado"] == "sin-credencial"

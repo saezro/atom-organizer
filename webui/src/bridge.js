@@ -327,6 +327,13 @@ export const api = {
   colaQuitar: (id) => call('cola_quitar', id),
   colaReintentar: (id) => call('cola_reintentar', id),
   colaReanudar: () => call('cola_reanudar'),
+  // Pestaña «Proceso» (`Api.proceso_actual`): foto del estado vivo (`snapshot.procesos` por
+  // organizar|resultado|crudos: estado, fase, hechos/total, por_pb, fichero_actual, eta, mbps,
+  // fallidas), `vivo`, `cola_subidas` ({pendientes[]}) y `cola_organizar` (= colaListar).
+  // colaSubidasQuitar/Reintentar actúan sobre un job de `cola_subidas` -> {ok, error?}.
+  procesoActual: () => call('proceso_actual'),
+  colaSubidasQuitar: (id) => call('cola_subidas_quitar', id),
+  colaSubidasReintentar: (id) => call('cola_subidas_reintentar', id),
   // Lectura sincrónica del estadillo para el modal previo (pilotos, dron,
   // nº de vuelos, franjas horarias). Devuelve el dict de info o {error}.
   readEstadilloInfo: (path) => call('read_estadillo_info', path),
@@ -729,7 +736,10 @@ export function onCloud(handler) {
 // Eventos de la subida del resultado (Python → JS), canal propio `atom:resultado`:
 //   kind 'start'  -> modo
 //   kind 'estado' -> modo, fase ('urgentes'|'resto'), urgentes{hechos,total}, resto{hechos,total}, mbps, eta
-//   kind 'done'   -> ok, cancelled, modo, continua, urgentes, resto, conflictos[[ruta,motivo]], fallidas[[ruta,error]], avisos[], sin_clasificar
+//   kind 'done'   -> ok, estado ('ok'|'incompleta'|'cancelada'), motivo (si no ok), pbs_faltantes[], csv_faltantes[],
+//                    manifiesto_error, cancelled, modo, continua, urgentes, resto, conflictos[[ruta,motivo]],
+//                    fallidas[[ruta,error]], avisos[], sin_clasificar, sin_clasificar_lista[{ruta,motivo}],
+//                    csv_nombre_invalido[], pb_sin_vuelo[], sin_terminar{n,pbs}
 //   kind 'aviso' / 'error' -> text
 export function onResultado(handler) {
   const wrapped = (e) => handler(e.detail)

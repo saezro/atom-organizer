@@ -121,3 +121,21 @@ def test_jobs_antiguos_sin_tipo_se_leen_como_crudo(tmp_path):
     ruta.write_text(json.dumps([{"id": "x", "folder": "/f", "prefix": "P", "inspeccion_id": 1,
                                  "creado_en": 0, "intentos": 0, "ultimo_error": ""}]), encoding="utf-8")
     assert cola_subidas.pendientes(ruta=ruta)[0]["tipo"] == "crudo"
+
+
+def test_marcar_intento_quita_cancelada(tmp_path):
+    ruta = tmp_path / "cola.json"
+    j = cola_subidas.encolar("/datos/v", "P", 1, ruta=ruta)
+    cola_subidas.agotar(j["id"], "cancelada", 5, ruta=ruta, cancelada=True)
+    assert cola_subidas.pendientes(ruta=ruta)[0].get("cancelada") is True
+    cola_subidas.marcar_intento(j["id"], "fallo de red", ruta=ruta)
+    assert "cancelada" not in cola_subidas.pendientes(ruta=ruta)[0]
+
+
+def test_encolar_job_cancelado_lo_revive(tmp_path):
+    ruta = tmp_path / "cola.json"
+    j = cola_subidas.encolar("/datos/v", "P", 1, ruta=ruta)
+    cola_subidas.agotar(j["id"], "cancelada", 5, ruta=ruta, cancelada=True)
+    otra = cola_subidas.encolar("/datos/v", "P", 1, ruta=ruta)
+    assert otra["id"] == j["id"] and "cancelada" not in otra and otra["intentos"] == 0
+    assert "cancelada" not in cola_subidas.pendientes(ruta=ruta)[0]
