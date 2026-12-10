@@ -1649,6 +1649,7 @@ def _vetar_sobrescrituras(manifiesto, filas: list[dict], progress_callback) -> l
     propietarios = manifiesto.rutas_salida_por_clave()
     libres: list[dict] = []
     vetadas = 0
+    destinos_vetados: set[str] = set()
     for fila in filas:
         conflicto = None
         for ruta in (fila["ruta_salida_original"], fila.get("ruta_salida_crop"),
@@ -1667,9 +1668,12 @@ def _vetar_sobrescrituras(manifiesto, filas: list[dict], progress_callback) -> l
             f"No se sobrescribe {conflicto}: ya existe y pertenece a otra imagen "
             f"del manifiesto (clave distinta de {fila.get('clave')}).")
         vetadas += 1
+        destinos_vetados.add(conflicto.casefold())
     if vetadas:
+        # Unidad única de la categoría `colision_destino` (ver atom_core.avisos): DESTINOS.
         progress_callback.emit(
-            f"\n[colisión] {vetadas} imagen(es) NO se escribieron para no "
+            f"\n[colisión] {len(destinos_vetados)} destino(s) ya ocupados por otra imagen: "
+            f"{vetadas} imagen(es) NO se escribieron para no "
             "sobrescribir un fichero ya organizado de otra imagen.\n")
     return libres
 

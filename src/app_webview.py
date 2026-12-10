@@ -5324,18 +5324,26 @@ class Api:
         elif not done.get("status"):
             E.marcar(job_id, E.ERROR, error="El proceso terminó sin resultado.", resumen=extra.strip())
         else:
-            errores = int(done.get("errors") or 0)
-            avisos = int(done.get("warnings") or 0)
+            # UNA sola fuente (las categorías del recolector, igual que el modal): «N errores · M tipos
+            # de aviso». `errors`/`warnings` cuentan líneas y no se mezclan con ellas.
+            n_err = int(done["n_errores"]) if "n_errores" in done else int(done.get("errors") or 0)
+            n_avi = int(done["n_avisos"]) if "n_avisos" in done else int(done.get("warnings") or 0)
+            con_errores = done.get("status") == "errors" or n_err > 0
             partes = [f"{done.get('n_procesadas')} de {done.get('n_total')} imágenes"
                       if done.get("n_total") is not None else "Terminado"]
-            if errores:
-                partes.append(f"{errores} con error")
-            if avisos:
-                partes.append(f"{avisos} avisos")
+            if n_err:
+                partes.append(f"{n_err} {'error' if n_err == 1 else 'errores'}")
+            if n_avi:
+                partes.append(f"{n_avi} {'tipo de aviso' if n_avi == 1 else 'tipos de aviso'}")
             if done.get("elapsed") is not None:
                 partes.append(f"{done['elapsed']} s")
-            E.marcar(job_id, E.HECHO, resumen=(" · ".join(partes) + "." + extra),
-                     error=(f"{errores} imágenes con error" if errores else ""))
+            resumen = " · ".join(partes) + "." + extra
+            if con_errores:
+                # No es un HECHO limpio: estado `error` (reintentable, la subida no se encola).
+                E.marcar(job_id, E.ERROR, resumen=resumen,
+                         error="Terminado con errores: revisa el detalle del resultado y reintenta.")
+                return
+            E.marcar(job_id, E.HECHO, resumen=resumen)
             job = E.obtener(job_id)
             if job is not None and E.subir_al_terminar(job):
                 self._cola_subir_resultado(job_id, params or job.get("params") or {}, done)

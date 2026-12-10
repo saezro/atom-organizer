@@ -22,6 +22,17 @@ describe('RevisionIndiceModal', () => {
     render(<RevisionIndiceModal modelo={modeloBase()} api={apiFalsa()} ahora={() => 1_000_000} />)
     expect(screen.getByTestId('ri-cuenta-atras').textContent).toMatch(/se continuará solo en 9:41 si no tocas nada/i)
   })
+  it('avisos agrupados (texto igual salvo cifras) y con tope; el resto plegado', () => {
+    const avisos = [
+      ...Array.from({ length: 8 }, (_, i) => `${i + 2} fotos del grupo g${i} quedan en SIN_ORDENAR`),
+      'otro aviso A', 'otro aviso B', 'otro aviso C',
+    ]
+    render(<RevisionIndiceModal modelo={modeloBase({ avisos })} api={apiFalsa()} ahora={() => 1_000_000} />)
+    const visibles = screen.getAllByTestId('ri-aviso-dato')
+    expect(visibles).toHaveLength(3)
+    expect(visibles[0].textContent).toMatch(/\(×8\)/)
+    expect(screen.getByTestId('ri-avisos-mas').textContent).toMatch(/\+1 tipo de aviso más/)
+  })
   it('chip de recomendación y chip de aplicada', () => {
     const m = modeloBase({ recomendaciones: [rec(), rec({ id: 'g2:1:vecino', aplicada: true })] })
     render(<RevisionIndiceModal modelo={m} api={apiFalsa()} ahora={() => 1_000_000} />)

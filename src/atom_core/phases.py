@@ -37,6 +37,7 @@ from concurrent.futures import ThreadPoolExecutor
 import external_tools as config
 import pipeline
 import utils
+from atom_core import avisos as avisos_mod
 from atom_core import cancelacion
 from atom_core import camara_rgb as camara_rgb_mod
 from atom_core import cierre as cierre_mod
@@ -1483,7 +1484,8 @@ class PipelinePhasesMixin:
             progress_callback.emit(
                 f"\nAVISO: {len(no_dji)} ficheros no DJI ignorados (quedan en origen): "
                 + ", ".join(os.path.basename(r) for r, _m in no_dji[:10])
-                + ("…" if len(no_dji) > 10 else "") + "\n")
+                + ("…" if len(no_dji) > 10 else "")
+                + f" [JPG: {indice_mod._n_jpg_no_dji(no_dji)}]\n")
         for dia, n_fotos in dias_sin_est:
             progress_callback.emit(
                 f"\nAVISO: día {dia} sin estadillo ({n_fotos} fotos) → "
@@ -1800,13 +1802,20 @@ class PipelinePhasesMixin:
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             futuro_excel = pool.submit(_indice_excel)
-            problemas = cierre_mod.verificar(manifiesto, cfg, csv_para_verificar)
+            detalle_cierre: dict[str, list[str]] = {}
+            problemas = cierre_mod.verificar(manifiesto, cfg, csv_para_verificar, detalle=detalle_cierre)
             futuro_excel.result()
+        # Detalle COMPLETO (todas las rutas) para el CSV de avisos: marcador que `organize` consume
+        # sin pintarlo en el log. El panel sigue con 10 ejemplos.
+        for codigo_detalle, lista_detalle in detalle_cierre.items():
+            progress_callback.emit(avisos_mod.STATS_AVISOS_DETALLE_PREFIX + json.dumps(
+                {"codigo": codigo_detalle, "detalle": lista_detalle}, ensure_ascii=False))
         if fase == "cierre":
             # Cierre suelto: una fila que ninguna tarea de apply reportó NO es un
             # run "interrumpido" que se avisa, es trabajo sin hacer -> ERROR.
             problemas = [
                 (cierre_mod.PREFIJO_ERROR + p) if ("siguen 'pendiente'/'en_curso'" in p
+                                                   and "sin asignar" not in p  # ámbar: ver cierre.verificar
                                                    and not p.startswith(cierre_mod.PREFIJO_ERROR)) else p
                 for p in problemas]
         tiempos["Cierre"] = time.monotonic() - marca
@@ -1875,7 +1884,8 @@ class PipelinePhasesMixin:
             progress_callback.emit(
                 f"\nAVISO: {len(no_dji)} ficheros no DJI ignorados (quedan en origen): "
                 + ", ".join(os.path.basename(r) for r, _m in no_dji[:10])
-                + ("…" if len(no_dji) > 10 else "") + "\n")
+                + ("…" if len(no_dji) > 10 else "")
+                + f" [JPG: {indice_mod._n_jpg_no_dji(no_dji)}]\n")
         for dia, n_fotos in dias_sin_est:
             progress_callback.emit(
                 f"\nAVISO: día {dia} sin estadillo ({n_fotos} fotos) → "

@@ -60,6 +60,7 @@ import pipeline
 import utils
 from atom_core import cancelacion
 from atom_core import revision_indice
+from atom_core.avisos import Recolector as RecolectorAvisos
 from atom_core import camara_rgb as camara_rgb_mod
 from atom_core.apply import STATS_APPLY_PREFIX, STATS_ERRORES_PREFIX, limpiar_parciales_huerfanos
 from atom_core.indice import STATS_INDICE_PREFIX
@@ -1021,6 +1022,9 @@ def run_task(
               # cuál fue la más lenta.
               "fases": []}
         _ERR_COUNT_RE = re.compile(r"[Hh]a habido (\d+) error")
+        # Recolector ÚNICO de avisos estructurados del run (ver atom_core.avisos): todo
+        # lo que emiten índice, apply, cierre, revisión y pipeline pasa por `_scan_errors`.
+        avisos_rec = RecolectorAvisos()
 
         # Medición de disco/CPU por fase (ver atom_core.medicion_recursos): se
         # arranca aquí y se para SIEMPRE en el `finally` de abajo, tanto si el
@@ -1107,7 +1111,19 @@ def run_task(
                 _t["csvs"].append(datos["csv"])
             return True
 
+        def _marcador_avisos_detalle(text: str) -> bool:
+            """Detalle completo de una categoría para el CSV: se consume, no se pinta."""
+            try:
+                return avisos_rec.agregar_marcador_detalle(text)
+            except Exception as _exc:  # noqa: BLE001 — visible, no silencioso
+                emit("log", f"ERROR: no se pudo recoger el detalle de avisos: {_exc}")
+                return True
+
         def _scan_errors(text: str) -> None:
+            try:
+                avisos_rec.agregar_texto(text)
+            except Exception:  # noqa: BLE001 — clasificar nunca puede tumbar el run
+                pass
             if _t["marcador"] is not None:
                 # Respaldo por regex solo cuando la fase no trajo marcador.
                 if "HA HABIDO AVISOS" in text:
@@ -1240,6 +1256,8 @@ def run_task(
                 return
             if _marcador_errores(text):
                 return
+            if _marcador_avisos_detalle(text):
+                return
             _scan_errors(text)
             if stats.on_line(text):
                 _emit_stats()
@@ -1247,6 +1265,7 @@ def run_task(
             if text.startswith(_PHASE_PREFIX):
                 phase_counter["i"] += 1
                 idx = phase_counter["i"]
+                avisos_rec.set_fase(idx)  # mismo aviso en otra fase = eco; en la misma = otro grupo
                 # Cerrar la fase anterior (duración + errores) antes de arrancar.
                 prev = None
                 if _t["phase_start"] is not None and idx > 1:
@@ -1274,6 +1293,8 @@ def run_task(
             text = str(s)
             if _marcador_errores(text):
                 return
+            if _marcador_avisos_detalle(text):
+                return
             if _emitir_marcador_stats(text, STATS_APPLY_PREFIX):
                 return
             # El pipeline original de Aerotools emite un "." por cada imagen como
@@ -1298,7 +1319,9 @@ def run_task(
         # reenvían por el MISMO camino que `_on_log` (log/summary) mientras dura
         # este run; se desinstala en el `finally` para no dejar una referencia
         # colgando entre runs.
-        set_sink_progreso(_on_log)
+        # El detalle de `[paralelismo]` queda en el log de la app y como `info` del CSV de avisos;
+        # ya NO va al log crudo del modal (era ruido técnico, no un aviso para el operario).
+        set_sink_progreso(avisos_rec.agregar_texto)
 
         host = HeadlessHost()
         # `phases.split_images` los lee con getattr y default neutro, así que la
@@ -1357,12 +1380,27 @@ def run_task(
         _sin_procesar = max(0, _t["origen"] - _t["procesadas"])
         if _sin_procesar > 0 and _t["total_errors"] == 0:
             _t["total_errors"] = _sin_procesar
+        # Categorías de error/aviso del recolector: un error estructurado (p. ej. imágenes
+        # sin fichero en destino) pone el run en rojo aunque ningún contador de texto lo dijera.
+        _n_cat_err = avisos_rec.n_errores()
+        _n_cat_avi = avisos_rec.n_avisos()
+        if _n_cat_err and _t["total_errors"] == 0:
+            _t["total_errors"] = _n_cat_err
         if _t["total_errors"] > 0 or _sin_procesar > 0:
             _status = "errors"
-        elif _t["total_warnings"] > 0:
+        elif _n_cat_avi > 0 or _t["total_warnings"] > 0:
             _status = "warning"
         else:
             _status = "ok"
+        _t["total_warnings"] = _n_cat_avi or (1 if _t["total_warnings"] else 0)
+        _avisos_csv = None
+        _avisos_csv_error = None
+        try:
+            _run_id = _t["start"].strftime("%Y%m%d_%H%M%S_%f")[:-3]  # ms: dos runs en el mismo segundo no se pisan
+            _avisos_csv = avisos_rec.escribir_csv(str(getattr(cfg, "output_folder", "") or ""), _run_id)
+        except Exception as _exc_csv:  # noqa: BLE001 — visible, no silencioso
+            _avisos_csv_error = f"{type(_exc_csv).__name__}: {_exc_csv}"
+            emit("log", f"ERROR no se pudo escribir AVISOS_<run>.csv: {_avisos_csv_error}")
         payload_done = {
             "status": _status,
             "errors": _t["total_errors"],
@@ -1376,6 +1414,8 @@ def run_task(
             "n_detalle_errores": _t["n_detalle_errores"],
             "n_detalle_avisos": _t["n_detalle_avisos"],
             "elapsed": elapsed,
+            # Avisos por CATEGORÍA (error|aviso; `info` solo va al CSV): lo que pinta el panel.
+            **avisos_rec.payload(_avisos_csv),
             "last": last,
             # Duración de CADA fase, en orden de ejecución -- el modal
             # destaca la más lenta (ver LEDGER-metricas-progreso.md). Tasks
@@ -1384,6 +1424,8 @@ def run_task(
         }
         # Agregado de disco/CPU de TODO el run: es lo que alimenta la línea de
         # veredicto del modal ("Cuello de botella: disco").
+        if _avisos_csv_error:
+            payload_done["avisos_csv_error"] = _avisos_csv_error
         recursos_totales = medidor.resumen_total()
         if recursos_totales is not None:
             payload_done["recursos_totales"] = recursos_totales

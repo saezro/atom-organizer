@@ -679,6 +679,9 @@ function AppInterna() {
                   detalle_avisos: info.detalle_avisos || [],
                   n_detalle_errores: info.n_detalle_errores,
                   n_detalle_avisos: info.n_detalle_avisos,
+                  avisos: info.avisos || [],
+                  avisosCsv: info.avisos_csv || null,
+                  avisosCsvError: info.avisos_csv_error || null,
                   elapsed: info.elapsed,
                 }
               : { ok: true }

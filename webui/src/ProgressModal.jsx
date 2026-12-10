@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { formatDuracion } from './formato.js'
 import { textoTerminadoConProblemas } from './textoCierre.js'
+import AvisosPanel from './AvisosPanel.jsx'
 
 // Modal de progreso por fases. Reemplaza la lluvia de "." por un checklist
 // estructurado con el nombre de la planta, la fase en curso + barra %, y el
@@ -355,6 +356,10 @@ export default function ProgressModal({
                 ? `${textoTerminadoConProblemas(finished)}${finished.elapsed != null ? ` · ${fmtDur(finished.elapsed)}` : ''}${finished.kind !== 'warning' && finished.csvs && finished.csvs.length ? ` · Lista: ${finished.csvs.join(', ')}` : ''}`
                 : `✓ Proceso terminado${finished.elapsed != null ? ` · ${fmtDur(finished.elapsed)}` : ''}`}
           </p>
+        )}
+
+        {finished && finished.avisos && finished.avisos.length > 0 && (
+          <AvisosPanel avisos={finished.avisos} csv={finished.avisosCsv} csvError={finished.avisosCsvError} />
         )}
 
         {/* Veredicto de cuello de botella (disco/CPU) del run completo. */}

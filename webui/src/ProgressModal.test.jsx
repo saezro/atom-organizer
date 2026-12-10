@@ -242,3 +242,26 @@ describe('ProgressModal — fallos por fase', () => {
     expect(container.textContent).not.toMatch(/SIN_ORDENAR/)
   })
 })
+
+describe('ProgressModal — avisos por categoría', () => {
+  const avisos = [
+    { codigo: 'sin_fichero_destino', severidad: 'error', n: 500, ejemplos: ['/o/a.jpg'], etiqueta: 'imágenes sin fichero en destino', accion: 'Relanza.' },
+    { codigo: 'dias_sin_estadillo', severidad: 'aviso', n: 30, ejemplos: ['2026-01-02 (30 fotos)'], etiqueta: 'imágenes en días sin estadillo', accion: 'Añade el estadillo.' },
+  ]
+
+  it('cabecera cuenta categorías (no líneas) y el panel pinta una fila por categoría', () => {
+    renderModal({
+      finished: { ok: true, fail: true, warn: true, kind: 'errors', errors: 1, avisos, avisosCsv: '/o/LOGS/AVISOS_1.csv',
+                  detalle_errores: ['x', 'y', 'z'], n_detalle_errores: 500 },
+    })
+    expect(screen.getByText(/^✗ Terminado con 1 fallo/)).toBeTruthy()  // errores antes que avisos
+    expect(screen.queryByText(/\+\d+ más/)).toBeNull()
+    expect(screen.getAllByTestId(/^aviso-/)).toHaveLength(2)
+    expect(screen.getByTestId('avisos-csv').textContent).toContain('AVISOS_1.csv')
+  })
+
+  it('solo avisos: «⚠ N tipos de aviso»', () => {
+    renderModal({ finished: { ok: true, warn: true, kind: 'warning', warnings: 1, avisos: [avisos[1]] } })
+    expect(screen.getAllByText(/⚠ 1 tipo de aviso/).length).toBeGreaterThan(0)
+  })
+})
