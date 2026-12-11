@@ -204,4 +204,34 @@ describe('PanelProceso', () => {
     render(<PanelProceso />)
     expect(await screen.findByTestId('cola-job-j1')).toBeTruthy()
   })
+
+  it('historial: runs recientes desplegables con su tabla por PB y los PB sin subir', async () => {
+    api.procesoActual.mockResolvedValue(vacio({
+      historial: [
+        {
+          fecha: '2026-12-11T10:15:00+01:00', tipo: 'resultado:normal', prefijo: 'KL05/INSPECCIONES/2026/',
+          destino: '/salida', estado: 'incompleta', motivo: 'PB sin subir completos: PB2 (3 fallidas).',
+          por_pb: [
+            { pb: 'PB1', estado: 'ok', ficheros_hechos: 4, ficheros_total: 4, fallidas: 0, bytes_done: 1, bytes_total: 1 },
+            { pb: 'PB2', estado: 'fallo', ficheros_hechos: 1, ficheros_total: 4, fallidas: 3, bytes_done: 1, bytes_total: 4 },
+          ],
+        },
+        { fecha: '2026-12-10T09:00:00+01:00', tipo: 'resultado:urgencia', destino: '/s2', estado: 'ok', por_pb: [] },
+      ],
+    }))
+    render(<PanelProceso />)
+    const run = await screen.findByTestId('historial-0')
+    expect(run.dataset.estado).toBe('incompleta')
+    expect(run.textContent).toContain('1 PB sin subir: PB2')
+    const tabla = within(run).getByTestId('tabla-por-pb')
+    const cab = within(tabla).getAllByRole('rowheader').map((h) => h.textContent.trim())
+    expect(cab).toEqual(['PB1 ✓', 'PB2 ✗ 3'])
+    expect(screen.getByTestId('historial-1').dataset.estado).toBe('ok')
+  })
+
+  it('historial vacío lo dice', async () => {
+    api.procesoActual.mockResolvedValue(vacio({ historial: [] }))
+    render(<PanelProceso />)
+    expect(await screen.findByText('Aún no hay subidas terminadas.')).toBeTruthy()
+  })
 })

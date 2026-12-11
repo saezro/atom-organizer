@@ -15,6 +15,14 @@ from tests.test_cloud_upload import gcs  # noqa: F401  (fixture)
 from tests.test_subida_resultado import PREFIJO, ProveedorFalso
 
 
+@pytest.fixture(autouse=True)
+def _sin_precheck_csv_local(monkeypatch):
+    """Estos tests cubren la mecánica de subida / la verificación contra el bucket (CSV
+    ausente incluido); el pre-chequeo «PB sin CSV en disco» tiene sus propios tests
+    (tests/test_subido_real.py)."""
+    monkeypatch.setattr(sr, "_pbs_sin_csv_local", lambda destino: [])
+
+
 def _manifiesto(raiz: Path, vuelos: list[tuple[str, str]], extra=()) -> None:
     """Manifiesto legible con imágenes hechas y asignadas en cada `(pb, vuelo)`."""
     ruta = raiz / NOMBRE_CARPETA_MANIFIESTO / NOMBRE_FICHERO_MANIFIESTO
@@ -28,7 +36,7 @@ def _manifiesto(raiz: Path, vuelos: list[tuple[str, str]], extra=()) -> None:
             con.execute(
                 "INSERT INTO imagenes (ruta_origen, clave, tipo, pb, vuelo, ruta_salida_original, "
                 "unassigned, estado, ejecucion_id) VALUES (?,?,?,?,?,?,0,'hecho',?)",
-                (f"/o/{i}", f"k{i}", "RGB", pb, vuelo, str(raiz / f"RGB/PB{pb}/x{i}.JPG"), ej))
+                (f"/origen/{i}", f"k{i}", "RGB", pb, vuelo, str(raiz / f"RGB/PB{pb}/x{i}.JPG"), ej))
     m.cerrar()
 
 
@@ -128,14 +136,16 @@ def test_pb_generales_no_exige_csv_ni_pb(tmp_path, gcs):
 
 
 def test_manifiesto_ilegible_no_da_ok_y_avisa(tmp_path, gcs):
+    """Un manifiesto que no se puede leer es, como un organizado sin terminar, un pre-chequeo
+    que corta ANTES de subir: no se puede comprobar que el organizado terminó, así que no se
+    sube nada (`OrganizadoSinTerminarError`), no un `resumen` incompleto tras subir."""
     v = [("1", "1")]
     _salida(tmp_path, v)
     m = tmp_path / NOMBRE_CARPETA_MANIFIESTO / NOMBRE_FICHERO_MANIFIESTO
     m.parent.mkdir(parents=True, exist_ok=True)
     m.write_bytes(b"esto no es sqlite")
-    r = _subir(tmp_path)
-    assert not r.ok and r.manifiesto_error
-    assert "manifiesto" in r.a_dict()["motivo"].lower()
+    with pytest.raises(sr.OrganizadoSinTerminarError, match="manifiesto"):
+        _subir(tmp_path)
 
 
 def test_vuelos_del_manifiesto_sin_fichero_es_error_visible(tmp_path):
@@ -271,15 +281,14 @@ def _poner_estado(raiz, estado, pb=None):
 
 @pytest.mark.parametrize("estado", ["pendiente", "fallido", "en_curso"])
 def test_filas_sin_terminar_no_dan_ok_y_listan_los_pb(tmp_path, gcs, estado):
-    """Organizar cancelado: solo GENERALES llegó a `hecho`, el resto sigue sin terminar."""
+    """Organizar cancelado: solo GENERALES llegó a `hecho`, el resto sigue sin terminar. Se
+    rechaza ANTES de construir el plan (no se sube nada de PB1 tampoco)."""
     _manifiesto(tmp_path, [("1", "1"), ("2", "1")], extra=[("GENERALES", "X")])
     _salida(tmp_path, [("1", "1"), ("2", "1")])
     _poner_estado(tmp_path, estado, "2")
-    r = _subir(tmp_path)
-    assert not r.ok and r.sin_terminar_n == 1 and r.sin_terminar_pbs == ["PB2"]
-    d = r.a_dict()
-    assert "1 imagen sin terminar de organizar (PB2)" in d["motivo"]
-    assert d["sin_terminar"] == {"n": 1, "pbs": ["PB2"]}
+    with pytest.raises(sr.OrganizadoSinTerminarError, match="PB2") as exc:
+        _subir(tmp_path)
+    assert "organizado sin terminar" in str(exc.value)
 
 
 def test_generales_sin_terminar_no_cuenta(tmp_path, gcs):
@@ -389,7 +398,7 @@ def test_resultado_en_destino_solo_lectura_con_wal_da_manifiesto_error(tmp_path,
     _salida(dest, [("1", "1")])
     restaurar = _solo_lectura(dest)
     try:
-        r = _subir(dest)
+        with pytest.raises(sr.OrganizadoSinTerminarError, match="sin consolidar en destino de solo lectura"):
+            _subir(dest)
     finally:
         restaurar()
-    assert not r.ok and "sin consolidar en destino de solo lectura" in r.manifiesto_error

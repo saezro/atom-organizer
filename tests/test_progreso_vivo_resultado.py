@@ -30,7 +30,7 @@ def test_progreso_por_pb_cuenta_una_vez_y_ordena_numerico():
     assert [g["pb"] for g in lista] == ["PB2", "PB10", "General"]
     pb2 = lista[0]
     assert (pb2["ficheros_hechos"], pb2["ficheros_total"], pb2["bytes_done"], pb2["bytes_total"], pb2["fallidas"]) == (1, 2, 20, 50, 1)
-    assert pb2["terminado"] is True   # todo resuelto (uno hecho + uno fallido)
+    assert pb2["terminado"] is False and pb2["estado"] == "fallo"  # con una fallida ya NO es terminado
     assert lista[1]["terminado"] is False
 
 
@@ -71,6 +71,7 @@ class _ProvConListado(ProveedorFalso):
 def test_subir_resultado_emite_listado_y_por_pb(tmp_path, gcs):  # noqa: F811
     destino = _arbol(tmp_path, {
         "TERMICA/PB1/V1/A_T.tiff": b"aa", "TERMICA/PB2/V1/B_T.tiff": b"bbb", "CSVs/PB1_V1_meta.csv": b"m", "CSVs/PB2_V1_meta.csv": b"n",
+        "RGB/PB1/V1/A_W.JPG": b"r", "RGB/PB2/V1/B_W.JPG": b"r",  # par RGB+térmica 1:1
     })
     eventos = []
     r = sr.subir_resultado(destino, 7, sr.MODO_NORMAL, auth=None, proveedor=_ProvConListado(),
@@ -81,4 +82,4 @@ def test_subir_resultado_emite_listado_y_por_pb(tmp_path, gcs):  # noqa: F811
     ult = eventos[-1]["por_pb"]
     assert {g["pb"] for g in ult} == {"PB1", "PB2", "General"}
     assert all(g["terminado"] and g["ficheros_hechos"] == g["ficheros_total"] for g in ult)
-    assert sum(g["bytes_done"] for g in ult) == 7
+    assert sum(g["bytes_done"] for g in ult) == 9

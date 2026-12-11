@@ -80,6 +80,28 @@ function ProcesoActual({ clave, titulo, p }) {
   )
 }
 
+const ETIQ_HIST = { ok: 'Completa', incompleta: 'Incompleta', error: 'Error', cancelada: 'Cancelada' }
+
+// Run terminado del historial: una línea desplegable con su tabla por PB (estado verificado).
+function RunHistorial({ r, i }) {
+  const malos = (r.por_pb || []).filter((g) => g.estado !== 'ok')
+  return (
+    <details data-testid={`historial-${i}`} data-estado={r.estado}>
+      <summary>
+        <strong>{ETIQ_HIST[r.estado] || r.estado}</strong>
+        <span>{r.fecha ? r.fecha.replace('T', ' ').slice(0, 19) : ''}</span>
+        <span>{r.tipo}</span>
+        <span title={r.prefijo || r.destino}>{r.prefijo || nombre(r.destino)}</span>
+        {malos.length > 0 && <span className="sub-pb-fallo">{malos.length} PB sin subir: {malos.map((g) => g.pb).join(', ')}</span>}
+      </summary>
+      {r.motivo && <span className="field-hint hint-warn">{r.motivo}</span>}
+      {Array.isArray(r.por_pb) && r.por_pb.length > 0
+        ? <TablaPorPB porPb={r.por_pb} />
+        : <span className="field-hint">Sin detalle por PB.</span>}
+    </details>
+  )
+}
+
 export default function PanelProceso() {
   const [datos, setDatos] = useState(null)
   const [falloCarga, setFalloCarga] = useState('')
@@ -137,6 +159,7 @@ export default function PanelProceso() {
     ...(datos?.snapshot?.avisos || []),
     ...(datos?.cola_subidas?.aviso_cola ? [datos.cola_subidas.aviso_cola] : []),
   ]
+  const historial = Array.isArray(datos?.historial) ? datos.historial : []
   const tope = datos?.max_intentos ?? null
   const colaOrganizarVacia = datos?.cola_organizar && Array.isArray(datos.cola_organizar.jobs) && datos.cola_organizar.jobs.length === 0
 
@@ -198,6 +221,12 @@ export default function PanelProceso() {
             </tbody>
           </table>
         )}
+      </section>
+
+      <section className="proceso-bloque proceso-historial" aria-label="Historial de subidas">
+        <span className="field-label">Historial de subidas</span>
+        {datos && historial.length === 0 && <span className="field-hint">Aún no hay subidas terminadas.</span>}
+        {historial.map((r, i) => <RunHistorial key={`${r.fecha}-${i}`} r={r} i={i} />)}
       </section>
 
       <section className="proceso-bloque" aria-label="Cola de organizar">

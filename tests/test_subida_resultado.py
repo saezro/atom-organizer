@@ -12,6 +12,14 @@ from atom_core import cloud_upload as cu
 from atom_core import subida_resultado as sr
 from atom_core.manifiesto import Manifiesto, NOMBRE_CARPETA_MANIFIESTO, NOMBRE_FICHERO_MANIFIESTO
 
+@pytest.fixture(autouse=True)
+def _sin_precheck_csv_local(monkeypatch):
+    """Estos tests cubren la mecánica de subida / la verificación contra el bucket (CSV
+    ausente incluido); el pre-chequeo «PB sin CSV en disco» tiene sus propios tests
+    (tests/test_subido_real.py)."""
+    monkeypatch.setattr(sr, "_pbs_sin_csv_local", lambda destino: [])
+
+
 PREFIJO = "KL05/INSPECCIONES/TERMICA_MODULOS/2026/"
 
 
@@ -36,7 +44,7 @@ def _arbol(raiz: Path, ficheros: dict[str, bytes], manifiesto: bool = True) -> P
                     con.execute(
                         "INSERT INTO imagenes (ruta_origen, clave, tipo, pb, vuelo, ruta_salida_original, "
                         "unassigned, estado, ejecucion_id) VALUES (?,?,?,?,?,?,0,'hecho',?)",
-                        (f"/o/{i}", f"k{i}", "RGB", pb, vuelo, str(raiz / f"RGB/PB{pb}/x{i}.JPG"), ej))
+                        (f"/origen/{i}", f"k{i}", "RGB", pb, vuelo, str(raiz / f"RGB/PB{pb}/x{i}.JPG"), ej))
             mf.cerrar()
     for rel, datos in ficheros.items():
         p = raiz / rel
@@ -753,7 +761,8 @@ def test_duplicado_sin_gemelo_en_csvs_es_sin_clasificar(tmp_path):
     _arbol(salida, {"RGB/PB1/V1/B_meta.csv": b"1", "CSVs/A_meta.csv": b"m", "RGB/PB1/V1/A_meta.csv": b"1"})
     sel = sr.seleccionar(salida, PREFIJO)
     assert sel.omitidos_duplicado == 1
-    assert sel.sin_clasificar_lista == [{"ruta": "RGB/PB1/V1/B_meta.csv", "motivo": "CSV sin copia en CSVs/"}]
+    (x,) = sel.sin_clasificar_lista
+    assert x["ruta"] == "RGB/PB1/V1/B_meta.csv" and x["motivo"] == "CSV sin copia en CSVs/"
 
 
 def test_location_meta_fuera_de_csvs_se_omiten_como_duplicado(tmp_path, caplog):

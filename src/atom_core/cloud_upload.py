@@ -198,6 +198,11 @@ class UploadPlan:
     root: Path
     items: list[UploadItem]
     prefix: str
+    # Carpetas/ficheros que el escaneo NO pudo leer (permisos, en uso, ruta demasiado larga):
+    # no entran en el plan, así que se anotan aquí y NUNCA se silencian.
+    errores_escaneo: list = field(default_factory=list)
+    # PB que el organizado detectó y que NO están en el plan (los rellena quien lo sabe).
+    pbs_fuera_del_plan: list = field(default_factory=list)
 
     @property
     def total_bytes(self) -> int:
@@ -236,27 +241,44 @@ def build_plan(root: Path, prefix: str = "", *,
     prefix = prefix.strip("/")
 
     items: list[UploadItem] = []
-    for path in sorted(root.rglob("*")):
+    errores: list[str] = []
+
+    def _onerror(exc: OSError) -> None:
+        # `Path.rglob` se tragaba estos errores: un PB entero en uso o ilegible desaparecía del
+        # plan sin ni un aviso. Aquí se anotan y llegan a la UI (`UploadPlan.errores_escaneo`).
+        errores.append(f"{getattr(exc, 'filename', '') or root}: {type(exc).__name__}: {exc}")
+        _log.error("ESCANEO: no se pudo leer %s (%s)", getattr(exc, "filename", ""), exc)
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_onerror):
         if should_stop is not None and should_stop():
             break
-        if not path.is_file():
-            continue
-        # El manifiesto del organizado vive dentro del destino (memoria para
-        # organizar por cachitos) pero nunca se entrega.
-        if ".organizado" in path.relative_to(root).parts:
-            continue
-        if path.name.lower() in IGNORED_NAMES:
-            continue
-        if allowed and path.suffix.lower() not in allowed:
-            continue
-        rel = path.relative_to(root).as_posix()
-        remote = f"{prefix}/{rel}" if prefix else rel
-        items.append(UploadItem(local=path, remote=remote,
-                                size=path.stat().st_size))
-        if on_progress is not None and len(items) % 250 == 0:
-            on_progress(len(items))
+        dirnames[:] = [d for d in dirnames if d != ".organizado"]
+        for nombre in filenames:
+            path = Path(dirpath) / nombre
+            # El manifiesto del organizado vive dentro del destino (memoria para
+            # organizar por cachitos) pero nunca se entrega.
+            if ".organizado" in path.relative_to(root).parts:
+                continue
+            if nombre.lower() in IGNORED_NAMES:
+                continue
+            if allowed and path.suffix.lower() not in allowed:
+                continue
+            try:
+                if not path.is_file():
+                    continue
+                size = path.stat().st_size
+            except OSError as exc:
+                errores.append(f"{path}: {type(exc).__name__}: {exc}")
+                _log.error("ESCANEO: no se pudo leer %s (%s)", path, exc)
+                continue
+            rel = path.relative_to(root).as_posix()
+            remote = f"{prefix}/{rel}" if prefix else rel
+            items.append(UploadItem(local=path, remote=remote, size=size))
+            if on_progress is not None and len(items) % 250 == 0:
+                on_progress(len(items))
+    items.sort(key=lambda it: it.local)
 
-    return UploadPlan(root=root, items=items, prefix=prefix)
+    return UploadPlan(root=root, items=items, prefix=prefix, errores_escaneo=errores)
 
 
 def agregar_estadillos(plan: UploadPlan, rutas: Iterable[str]) -> list[str]:
@@ -995,6 +1017,10 @@ class UploadResult:
     # `ifGenerationMatch=0` (ver `YaExiste`). Es la medida de lo que el listado
     # previo NO llegó a ver: si crece, el inventario se está quedando corto.
     skipped_precondicion: int = 0
+    # 412 cuyo objeto remoto NO coincide con el local (tamaño distinto o ausente): van también
+    # a `failed`. `verif_412_error` = no se pudo listar el bucket para comprobarlos.
+    conflictos_412: list = field(default_factory=list)
+    verif_412_error: str = ""
     # Si se pudo consultar el bucket. False = se subió a ciegas, fiándose solo
     # del manifiesto local, y por tanto el `skipped` puede quedarse corto.
     reconciliado: bool = False
@@ -1016,11 +1042,104 @@ class UploadResult:
         return (self.bytes_sent * 8) / self.elapsed / 1_000_000
 
 
-def _texto_pb_listo(pb: str) -> str:
+_RE_TIPO_TERM = re.compile(r"_t(?:_point\d+)?\.(?:tiff?|jpe?g)$", re.IGNORECASE)
+_RE_TIPO_RGB = re.compile(r"_(?:w|v|z)(?:_point\d+)?(?:_crop)?\.jpe?g$", re.IGNORECASE)
+_RE_PB_COMP = re.compile(r"^PB(\d+)(?:_|$)", re.IGNORECASE)
+TIPO_RGB, TIPO_TERMICA = "RGB", "térmica"
+
+
+def tipo_imagen(rel: str) -> str | None:
+    """`RGB` / `térmica` de una ruta relativa (carpeta raíz `RGB/`·`TERMICA/` o, si no la hay, el
+    sufijo del nombre: `_T.tiff`, `_W.jpg`...). `None` = ni imagen RGB ni térmica (CSV, estadillo...)."""
+    partes = rel.replace("\\", "/").split("/")
+    top = partes[0].upper()
+    nombre = partes[-1]
+    if not re.search(r"\.(?:tiff?|jpe?g)$", nombre, re.IGNORECASE):
+        return None
+    if top == "TERMICA":
+        return TIPO_TERMICA
+    if top == "RGB":
+        return TIPO_RGB
+    if _RE_TIPO_TERM.search(nombre):
+        return TIPO_TERMICA
+    if _RE_TIPO_RGB.search(nombre):
+        return TIPO_RGB
+    return None
+
+
+def tipos_por_pb(items, prefix: str) -> dict[str, list[str]]:
+    """`{"PB6": ["RGB", "térmica"]}` de los ficheros del plan (misma etiqueta de PB que `pb_listo`)."""
+    pref = prefix.strip("/") + "/" if prefix.strip("/") else ""
+    out: dict[str, set] = {}
+    for it in items:
+        rel = it.remote[len(pref):] if pref and it.remote.startswith(pref) else it.remote
+        t = tipo_imagen(rel)
+        if t is None:
+            continue
+        for comp in rel.split("/")[:-1]:
+            m = _RE_PB_COMP.match(comp)
+            if m:
+                out.setdefault(f"PB{int(m.group(1))}", set()).add(t)
+                break
+    return {k: sorted(v) for k, v in out.items()}
+
+
+def texto_tipos(tipos) -> str:
+    return " + ".join(tipos) if tipos else "tipo sin identificar"
+
+
+def _texto_pb_listo(pb: str, tipos=()) -> str:
+    """El tipo SIEMPRE va en el texto: «PB 6 listo (RGB)» no es «PB 6 listo» a secas, que el
+    operario lee como par RGB+térmica completo."""
     m = re.fullmatch(r"PB(\d+)", pb or "", re.IGNORECASE)
     if m:
-        return f"PB {int(m.group(1))} listo para analizar"
+        return f"PB {int(m.group(1))} listo para analizar · subido: {texto_tipos(tipos)}"
     return f"{pb or 'General'}: subida verificada"
+
+
+def _md5_local_item(manifest, item) -> str:
+    """md5 (base64) del fichero local de `item`; \"\" si no se puede calcular (no hay fichero)."""
+    try:
+        return (manifest.md5_de(item) if manifest is not None else "") or _file_md5_b64(item.local)
+    except OSError:
+        return ""
+
+
+def _verificar_412(provider, plan, pending, hecho: dict, result, manifest=None) -> None:
+    """Un 412 (`ifGenerationMatch=0`) solo es «ya está» si el objeto remoto coincide con el
+    local: mismo tamaño (y md5 si ambos lo traen). Rust solo devuelve el CONTADOR, así que se
+    comprueba (LIST, sin descargar) todo item que ni falló ni subió con md5 propio. Lo que
+    difiere pasa a `result.failed` como conflicto (visible), y si no se puede listar se anota
+    en `result.verif_412_error` (nunca se da por bueno en silencio)."""
+    md5_subidos = hecho.get("md5") or {}
+    fallados = {str(r) for r, _m in (hecho.get("fallidos") or [])}
+    candidatos = [i for i in pending if i.remote not in fallados and i.remote not in md5_subidos]
+    try:
+        remotos = provider.listar_remotos(plan.prefix)
+    except Exception as exc:  # noqa: BLE001 - visible, no silencioso
+        remotos = None
+        result.verif_412_error = f"No se pudo comprobar los 412 contra el bucket: {type(exc).__name__}: {exc}"
+    if remotos is None:
+        result.verif_412_error = result.verif_412_error or (
+            "No se pudo comprobar los 412 contra el bucket (listado no disponible).")
+        _log.error("412 SIN VERIFICAR: %s", result.verif_412_error)
+        return
+    for it in candidatos:
+        r = remotos.get(it.remote)
+        if r is None:
+            motivo = "412 pero el objeto no aparece en el bucket"
+        elif it.size >= 0 and r.size != it.size:
+            motivo = f"conflicto 412: tamaño remoto {r.size} != {it.size} local"
+        elif r.md5 and not (md5_local := _md5_local_item(manifest, it)):
+            # Sin md5 local no se puede probar que sea el mismo contenido: nunca «hecho» solo por tamaño.
+            motivo = "412 sin verificar: no se pudo calcular el md5 local (solo coincide el tamaño)"
+        elif r.md5 and md5_local != r.md5:
+            motivo = "conflicto 412: md5 remoto distinto del local"
+        else:
+            continue
+        _log.error("FALLÓ %s → %s", it.remote, motivo)
+        result.failed.append((it.remote, motivo))
+        result.conflictos_412.append(it.remote)
 
 
 def _upload_plan_rust(rust, plan, provider, pending, result, manifest, bytes_pendientes,
@@ -1033,6 +1152,7 @@ def _upload_plan_rust(rust, plan, provider, pending, result, manifest, bytes_pen
     por_remote = {i.remote: i for i in pending}
     t0 = time.monotonic()
     ultimo = {"p": None}
+    tipos_plan = tipos_por_pb(pending, plan.prefix)
 
     def _foto(p: dict, final: bool = False) -> dict:
         elapsed = max(time.monotonic() - t0, 1e-6)
@@ -1065,8 +1185,9 @@ def _upload_plan_rust(rust, plan, provider, pending, result, manifest, bytes_pen
                 if on_stats is not None:
                     on_stats(_foto(ev))
             elif kind == "pb_listo":
+                ev = {**ev, "tipos": tipos_plan.get(str(ev.get("pb", "")), [])}
                 if on_progress is not None:
-                    on_progress(_texto_pb_listo(str(ev.get("pb", ""))))
+                    on_progress(_texto_pb_listo(str(ev.get("pb", "")), ev["tipos"]))
                 if on_evento is not None:
                     on_evento(ev)
             elif kind == "error":
@@ -1100,6 +1221,8 @@ def _upload_plan_rust(rust, plan, provider, pending, result, manifest, bytes_pen
     result.elapsed = float(hecho.get("elapsed") or (time.monotonic() - t0))
     result.retries = int(hecho.get("reintentos", 0))
     result.failed = [(str(r), str(m)) for r, m in (hecho.get("fallidos") or [])]
+    if n412 > 0:
+        _verificar_412(provider, plan, pending, hecho, result, manifest)
     if hecho.get("abortado"):
         result.abortado = f"{hecho['abortado']} · subida abortada"
         _log.error("ABORTO: %s", result.abortado)
@@ -1110,7 +1233,7 @@ def _upload_plan_rust(rust, plan, provider, pending, result, manifest, bytes_pen
     result.medidas = {**{k: medidas.get(k, 0.0) for k in MEDIDAS_SEGUNDOS},
                       "reintentos": dict(medidas.get("reintentos") or {})}
     if on_stats is not None:
-        foto = _foto({**p, "files_done": result.uploaded + n412 + len(result.failed),
+        foto = _foto({**p, "files_done": result.uploaded + n412 + len(result.failed) - len(result.conflictos_412),
                       "bytes_done": result.bytes_sent}, final=True)
         try:
             on_stats(foto)
@@ -1121,7 +1244,33 @@ def _upload_plan_rust(rust, plan, provider, pending, result, manifest, bytes_pen
               result.retries, len(result.failed))
     for objeto, motivo in result.failed:
         _log.error("FALLÓ %s → %s", objeto, motivo)
+    _informar_fin(plan, pending, on_progress)
     return result
+
+
+def _informar_fin(plan, pending, on_progress) -> None:
+    """Cierra el FIN con lo que el recuento «N subidos · 0 fallos» NO dice: qué tipos se subieron
+    y qué PB se esperaban y no estaban en el plan (lo que no está en el plan no sale como fallo)."""
+    lineas = []
+    n_tipo: dict[str, int] = {}
+    pref = plan.prefix.strip("/") + "/" if plan.prefix.strip("/") else ""
+    for it in pending:
+        t = tipo_imagen(it.remote[len(pref):] if pref and it.remote.startswith(pref) else it.remote)
+        if t:
+            n_tipo[t] = n_tipo.get(t, 0) + 1
+    if n_tipo:
+        lineas.append("FIN por tipo: " + " · ".join(f"{t} {n}" for t, n in sorted(n_tipo.items())))
+    fuera = list(getattr(plan, "pbs_fuera_del_plan", None) or [])
+    if fuera:
+        lineas.append("ATENCIÓN: PB esperados que NO estaban en el plan (no se han subido): " + ", ".join(fuera))
+    err = list(getattr(plan, "errores_escaneo", None) or [])
+    if err:
+        lineas.append(f"ATENCIÓN: {len(err)} ruta(s) que el escaneo no pudo leer y quedan fuera del plan "
+                      f"(p. ej. {err[0]})")
+    for ln in lineas:
+        (_log.error if ln.startswith("ATENCIÓN") else _log.info)(ln)
+        if on_progress is not None:
+            on_progress(ln)
 
 
 class _ManifiestoNulo:

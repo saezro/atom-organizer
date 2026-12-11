@@ -5,17 +5,42 @@ import { textoListado } from './ProgresoSubida'
 
 describe('TablaPorPB', () => {
   const por = [
-    { pb: 'General', ficheros_hechos: 1, ficheros_total: 1, bytes_done: 5, bytes_total: 5, fallidas: 0, terminado: true },
-    { pb: 'PB10', ficheros_hechos: 2, ficheros_total: 4, bytes_done: 1e9, bytes_total: 2e9, fallidas: 1, terminado: false },
-    { pb: 'PB2', ficheros_hechos: 3, ficheros_total: 3, bytes_done: 3e9, bytes_total: 3e9, fallidas: 0, terminado: true },
+    { pb: 'General', ficheros_hechos: 1, ficheros_total: 1, bytes_done: 5, bytes_total: 5, fallidas: 0, estado: 'ok' },
+    { pb: 'PB10', ficheros_hechos: 2, ficheros_total: 4, bytes_done: 1e9, bytes_total: 2e9, fallidas: 1, pendientes: 1, estado: 'fallo' },
+    { pb: 'PB2', ficheros_hechos: 3, ficheros_total: 3, bytes_done: 3e9, bytes_total: 3e9, fallidas: 0, estado: 'ok' },
+    { pb: 'PB4', ficheros_hechos: 3, ficheros_total: 3, bytes_done: 3e9, bytes_total: 3e9, fallidas: 0, estado: 'sin_verificar' },
   ]
+  const cabecera = (f) => within(f).getAllByRole('rowheader')[0].textContent.trim()
 
-  it('ordena PB numérico, marca ✓ en terminados y enseña fallidas', () => {
+  it('ordena PB numérico; ✓ solo en ok, ✗ rojo con el número en fallo, ámbar sin verificar', () => {
     render(<TablaPorPB porPb={por} />)
     const filas = within(screen.getByTestId('tabla-por-pb')).getAllByRole('row').slice(1)
-    expect(filas.map((f) => within(f).getAllByRole('rowheader')[0].textContent.trim())).toEqual(['PB2 ✓', 'PB10', 'General ✓'])
-    expect(filas[1].textContent).toContain('2 / 4')
-    expect(filas[1].textContent).toContain('1,00 / 2,00 GB')
+    expect(filas.map(cabecera)).toEqual(['PB2 ✓', 'PB4 ?', 'PB10 ✗ 2', 'General ✓'])
+    expect(filas[2].querySelector('.sub-pb-fallo')).toBeTruthy()
+    expect(filas[1].querySelector('.sub-pb-ambar')).toBeTruthy()
+    expect(filas[2].textContent).toContain('2 / 4')
+    expect(filas[2].textContent).toContain('1,00 / 2,00 GB')
+  })
+
+  it('nunca pone ✓ por `terminado` ni sin verificar contra el bucket', () => {
+    render(<TablaPorPB porPb={[
+      { pb: 'PB1', ficheros_hechos: 2, ficheros_total: 2, bytes_done: 1, bytes_total: 1, fallidas: 0, terminado: true },
+      { pb: 'PB2', ficheros_hechos: 2, ficheros_total: 2, bytes_done: 1, bytes_total: 1, fallidas: 0, estado: 'en_curso' },
+    ]} />)
+    expect(screen.queryByLabelText('subido y verificado')).toBeNull()
+  })
+
+  it('PB al que le falta un tipo (RGB/térmica) sale ✗ con el motivo aunque no haya fallidas', () => {
+    render(<TablaPorPB porPb={[{ pb: 'PB6', ficheros_hechos: 3, ficheros_total: 3, bytes_done: 1, bytes_total: 1, fallidas: 0, estado: 'fallo', motivo_par: 'falta térmica en el bucket (RGB 3, térmica 0)' }]} />)
+    const fila = screen.getByText(/PB6/).closest('th')
+    expect(fila.textContent).toContain('✗ 1')
+    expect(fila.textContent).toContain('falta térmica')
+  })
+
+  it('PB con todo fallido sale ✗ rojo, no ✓', () => {
+    render(<TablaPorPB porPb={[{ pb: 'PB3', ficheros_hechos: 0, ficheros_total: 5, bytes_done: 0, bytes_total: 5, fallidas: 5, estado: 'fallo' }]} />)
+    expect(screen.getByText(/✗ 5/)).toBeTruthy()
+    expect(screen.queryByText('✓')).toBeNull()
   })
 
   it('no pinta nada sin datos', () => {

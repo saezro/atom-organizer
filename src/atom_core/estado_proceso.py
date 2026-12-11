@@ -238,6 +238,8 @@ class EstadoProceso:
                 return self._procesos.get(RESULTADO)
             p = self._procesos.get(RESULTADO) or self._actual(RESULTADO)
             p["ok"] = bool(d.get("ok"))
+            if isinstance(d.get("por_pb"), list) and d["por_pb"]:
+                p["por_pb"] = d["por_pb"]  # estado FINAL verificado contra el bucket
             if d.get("cancelled"):
                 p["estado"] = CANCELADO
             elif d.get("ok"):

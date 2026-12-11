@@ -123,7 +123,8 @@ def motivo_sin_clasificar(rel: str) -> str:
     if top in ("RGB", "TERMICA") and partes[-1].lower().endswith(("_location.csv", "_meta.csv")):
         return "CSV sin copia en CSVs/"
     if top in ("RGB", "TERMICA"):
-        return f"extensión o nombre no reconocido bajo {top}/"
+        tipo = cu.tipo_imagen(rel) or top.lower()
+        return f"{tipo} sin clasificar (extensión o nombre no reconocido bajo {top}/)"
     if top == "CSVs":
         return "CSV fuera de CSVs/<vuelo>_meta|location.csv y CSVs/_criterio/"
     if top == "ESTADILLOS":
@@ -228,6 +229,8 @@ def sin_ordenar_ultima_ejecucion(destino: Path) -> tuple[set[str], list[str]]:
     return rels, []
 
 
+AVISO_CSV_DESACTIVADO = "CSV meta/location desactivado: no se exige el CSV de cada vuelo."
+
 _PB_GENERALES = frozenset({"GENERALES", "GENERAL", "FOTOS GENERALES", "FOTOS_GENERALES"})
 
 
@@ -265,19 +268,24 @@ def imagenes_sin_terminar(destino) -> tuple[int, list[str], str]:
         con = _abrir_manifiesto_ro(ruta)
         try:
             filas = con.execute(
-                "SELECT COALESCE(pb, ''), COUNT(*) FROM imagenes "
-                "WHERE estado IN ('pendiente', 'fallido', 'en_curso') GROUP BY pb").fetchall()
+                "SELECT COALESCE(pb, ''), ruta_origen, estado, COALESCE(motivo_fallo, '') FROM imagenes "
+                "WHERE estado IN ('pendiente', 'fallido', 'en_curso')").fetchall()
         finally:
             con.close()
     except sqlite3.Error as exc:
         return 0, [], f"No se pudo leer el manifiesto ({exc}): no se puede comprobar que el organizado terminó."
+    # Destino acumulado (multi-día): cuenta CUALQUIER fila pendiente/en curso/fallida del
+    # manifiesto, sea de la ejecución que sea (lo pendiente de ayer también deja el PB a medias).
+    # Solo se excluyen las vetadas por colisión (`apply._vetar_sobrescrituras`): rechazo deliberado.
     n = 0
     pbs: set[str] = set()
-    for pb, c in filas:
+    for pb, ruta_o, estado, motivo in filas:
         pb = str(pb).strip()
         if pb.upper() in _PB_GENERALES:
             continue
-        n += int(c)
+        if estado == "fallido" and str(motivo).startswith("No se sobrescribe"):
+            continue
+        n += 1
         if pb:
             pbs.add(pb)
     orden = sorted(pbs, key=lambda x: (not x.isdigit(), int(x) if x.isdigit() else 0, x))
@@ -294,12 +302,14 @@ def _plan_con_pb(items, prefijo: str) -> bool:
     return False
 
 
-def comprobar_pbs(vuelos, items, frescos: dict | None, prefijo: str) -> tuple[list[str], list[str]]:
+def comprobar_pbs(vuelos, items, frescos: dict | None, prefijo: str,
+                  exigir_csv: bool = True) -> tuple[list[str], list[str]]:
     """`(pbs_faltantes, csv_faltantes)` del organizado frente a lo que se sube.
 
     - PB del manifiesto sin ninguna carpeta `PB<n>`/`PB<n>_…` en las rutas del plan.
     - Vuelo `PB<n>_V<m>` sin `CSVs/PB<n>_V<m>_meta.csv` ni `_location.csv` en el bucket
       (`frescos` = listado fresco tras subir; `None` = no comprobable, no se mira).
+      `exigir_csv=False` (meta/location desactivado en el organizado): no se exige ningún CSV.
     Misma regla que la Suite (`lib/gcs/vuelos.js`): sin esos CSV el PB no aparece."""
     pref = prefijo.strip("/") + "/"
     comps: set[str] = set()  # componentes de carpeta completos (un PB puede llevar `_`)
@@ -320,9 +330,14 @@ def comprobar_pbs(vuelos, items, frescos: dict | None, prefijo: str) -> tuple[li
         legacy = re.compile(rf"^{re.escape(base)}_\d+(?:_.*)?$")
         return any(padre == base and legacy.match(c) for padre, c in hijos)
     pbs = sorted({pb for pb, _v in vuelos}, key=lambda x: (not x.isdigit(), int(x) if x.isdigit() else 0, x))
-    pbs_falta = [f"PB{pb}" for pb in pbs if not _hay_pb(pb)]
+    # Sin térmica en lo que se sube (misma regla que `verificar_por_pb`/`motivo_par`: un PB sin
+    # par RGB+térmica no está listo) el PB también se da por faltante.
+    pares = contar_pares(it.remote[len(pref):] if it.remote.startswith(pref) else it.remote
+                         for it in items)
+    pbs_falta = [f"PB{pb}" for pb in pbs
+                 if not _hay_pb(pb) or pares.get(f"PB{norm_pb(pb)}", {}).get("termica", 0) == 0]
     csv_falta: list[str] = []
-    if frescos is not None:
+    if frescos is not None and exigir_csv:
         base = (pref + "CSVs/").casefold()
         nombres = {k.casefold()[len(base):] for k in frescos
                    if k.casefold().startswith(base) and "/" not in k[len(base):]}
@@ -363,6 +378,11 @@ class Seleccion:
     sin_clasificar_lista: list = field(default_factory=list)  # [{ruta, motivo}]
     omitidos_duplicado: int = 0
     avisos: list = field(default_factory=list)
+    errores_escaneo: list = field(default_factory=list)  # rutas que el escaneo no pudo leer
+    # TODO el árbol local que `build_plan` escaneó (excepto `.organizado`/logs, ya fuera del
+    # escaneo): urgentes + resto + sin_clasificar + omitidos_duplicado. Para comparar un PB
+    # completo (RGB+térmica) contra el bucket hace falta ver también lo que NO se sube.
+    todos: list = field(default_factory=list)
 
 
 def seleccionar(destino, prefijo: str) -> Seleccion:
@@ -370,7 +390,10 @@ def seleccionar(destino, prefijo: str) -> Seleccion:
     destino = Path(destino)
     plan = cu.build_plan(destino, prefijo, suffixes=())  # () = sin filtro; ya salta `.organizado`
     sin_ord, avisos = sin_ordenar_ultima_ejecucion(destino)
-    sel = Seleccion(avisos=list(avisos))
+    sel = Seleccion(avisos=list(avisos), errores_escaneo=list(plan.errores_escaneo))
+    if sel.errores_escaneo:
+        sel.avisos.append(f"{len(sel.errores_escaneo)} ruta(s) no se pudieron leer al escanear y NO "
+                          f"están en el plan (p. ej. {sel.errores_escaneo[0]}).")
     rels = frozenset(i.local.relative_to(destino).as_posix() for i in plan.items)
     for item in plan.items:
         rel = item.local.relative_to(destino).as_posix()
@@ -380,6 +403,7 @@ def seleccionar(destino, prefijo: str) -> Seleccion:
             continue
         if top.lower() in _EXCLUIDAS or top == NOMBRE_SIN_ORDENAR:
             continue
+        sel.todos.append(item)
         clase = clasificar(rel, rels)
         if clase == URGENTE:
             sel.urgentes.append(item)
@@ -389,7 +413,8 @@ def seleccionar(destino, prefijo: str) -> Seleccion:
             sel.omitidos_duplicado += 1
         else:
             sel.sin_clasificar += 1
-            sel.sin_clasificar_lista.append({"ruta": rel, "motivo": motivo_sin_clasificar(rel)})
+            sel.sin_clasificar_lista.append({"ruta": rel, "motivo": motivo_sin_clasificar(rel),
+                                             "pb": pb_de(rel), "tipo": cu.tipo_imagen(rel) or ""})
             logger.warning("resultado: sin clasificar %s", rel)
     if sel.omitidos_duplicado:
         logger.info("resultado: %d *_location/_meta.csv fuera de CSVs/ omitidos (duplicados de CSVs/)",
@@ -397,6 +422,24 @@ def seleccionar(destino, prefijo: str) -> Seleccion:
     if sel.sin_clasificar:
         sel.avisos.append(f"{sel.sin_clasificar} fichero(s) sin clasificar: no se suben (ver log).")
     return sel
+
+
+def escribir_sin_clasificar_csv(destino, lista: list[dict], *, ahora=None) -> str:
+    """Lista COMPLETA de `sin_clasificar_lista` en `<destino>/LOGS/SIN_CLASIFICAR_<ts>.csv`
+    (el panel solo enseña 10 ejemplos; aquí no se pierde ninguno). Lanza `OSError` si no se
+    puede escribir: lo decide quien llama si eso frena el aviso o no (nunca en silencio)."""
+    import csv
+    import time as _time
+    carpeta = Path(destino) / "LOGS"
+    carpeta.mkdir(parents=True, exist_ok=True)
+    ts = ahora or _time.strftime("%Y%m%dT%H%M%S")
+    ruta = carpeta / f"SIN_CLASIFICAR_{ts}.csv"
+    with open(ruta, "w", newline="", encoding="utf-8-sig") as fh:
+        w = csv.writer(fh)
+        w.writerow(["pb", "tipo", "ruta", "motivo"])
+        for x in lista:
+            w.writerow([x.get("pb", ""), x.get("tipo", ""), x.get("ruta", ""), x.get("motivo", "")])
+    return str(ruta)
 
 
 # ---------------------------------------------------------------------------
@@ -412,6 +455,53 @@ class SubidaResultadoError(RuntimeError):
 
 class SinManifiestoError(SubidaResultadoError):
     """Ni la carpeta elegida ni sus padres tienen `.organizado/manifiesto.db`."""
+
+
+class OrganizadoSinTerminarError(SubidaResultadoError):
+    """El organizado de la carpeta aún no ha terminado (filas pendiente/en_curso/fallido, o
+    falta el CSV meta/location de algún vuelo): NO se sube nada. Un plan armado a mitad de
+    organizar se queda corto de PB enteros (su térmica, su CSV) sin que la subida lo note
+    hasta verificar al final; aquí se corta ANTES de tocar la red, para manual, cola y
+    auto-subida por igual (todas pasan por `subir_resultado`)."""
+
+
+def organizado_sin_terminar(destino, exigir_csv: bool = True) -> str:
+    """Motivo (no vacío) si el organizado de `destino` NO ha terminado: filas del manifiesto
+    aún `pendiente`/`en_curso`/`fallido` (un PB a medias, como el que deja un organizar
+    cortado). "" si está todo listo.
+
+    Solo mira el ESTADO de las filas, no si el CSV ya se escribió: lo del CSV ya lo exige
+    `comprobar_pbs` tras subir (`pbs_faltantes`/`csv_faltantes`), que compara contra el
+    BUCKET (no contra el disco) y por eso tolera que el CSV se genere en un paso posterior
+    del organizado sin que la fila deje de estar `hecho`."""
+    n, pbs, error = imagenes_sin_terminar(destino)
+    if error:
+        return error
+    if n > 0:
+        return (f"organizado sin terminar: {n} {'imagen' if n == 1 else 'imágenes'} "
+                f"pendiente/en_curso/fallido{' (' + ', '.join(pbs) + ')' if pbs else ''}.")
+    sin_csv = _pbs_sin_csv_local(destino) if exigir_csv else []
+    if sin_csv:
+        return f"organizado sin terminar: {', '.join(sin_csv)} sin CSV meta/location."
+    return ""
+
+
+def _pbs_sin_csv_local(destino) -> list[str]:
+    """PB (`["PB3", ...]`) con algún vuelo hecho en el manifiesto sin `CSVs/PBn_Vm_meta.csv` ni
+    `_location.csv` en disco: el organizado no escribió su CSV y la Suite no lo mostraría.
+    Si el manifiesto no se puede leer no dice nada (ya lo avisa `imagenes_sin_terminar`)."""
+    vuelos, error = vuelos_del_manifiesto(destino)
+    if error:
+        return []
+    carpeta = Path(destino) / "CSVs"
+    try:
+        nombres = {p.name.casefold() for p in carpeta.iterdir()} if carpeta.is_dir() else set()
+    except OSError:
+        nombres = set()
+    faltan = {pb for pb, v in vuelos if v
+              and f"PB{pb}_V{v}_meta.csv".casefold() not in nombres
+              and f"PB{pb}_V{v}_location.csv".casefold() not in nombres}
+    return [f"PB{pb}" for pb in sorted(faltan, key=lambda x: (not x.isdigit(), int(x) if x.isdigit() else 0, x))]
 
 
 MAX_ASCENSO_RAIZ = 3  # niveles máximos que se sube buscando el manifiesto
@@ -620,16 +710,24 @@ def _vuelo_de(rel: str) -> str | None:
     return None
 
 
-_RE_PB = re.compile(r"^PB(\d+)(?:_|$)", re.IGNORECASE)
+# Id COMPLETO del PB: `PB1`, `PB1_V2[_suf]` -> «1»; `PB1_2` y `PB1_2_V1` -> «1_2» (un PB con `_` en
+# el nombre NO es el PB 1). La carpeta legacy `PB1/PB1_2` cuenta como PB1 (gana el primer componente).
+_RE_PB_ID = re.compile(r"^PB(\d[^/]*?)(?:_V\d+(?:_.*)?)?$", re.IGNORECASE)
 GRUPO_GENERAL = "General"
 
 
+def norm_pb(pb: str) -> str:
+    """Id de PB normalizado (`01` -> `1`, `1_2` igual) para comparar el del manifiesto con el de rutas."""
+    pb = str(pb).strip()
+    return str(int(pb)) if pb.isdigit() else pb
+
+
 def pb_de(rel: str) -> str:
-    """Grupo PB (`PB17`) de una ruta relativa (carpeta `PBn` o `PBn_Vm…`); sin PB → 'General'."""
+    """Grupo PB (`PB17`, `PB1_2`) de una ruta relativa (carpeta `PBn` o `PBn_Vm…`); sin PB → 'General'."""
     for p in rel.split("/")[:-1]:
-        m = _RE_PB.match(p)
+        m = _RE_PB_ID.match(p)
         if m:
-            return f"PB{int(m.group(1))}"
+            return f"PB{norm_pb(m.group(1))}"
     return GRUPO_GENERAL
 
 
@@ -675,9 +773,109 @@ class ProgresoPorPB:
         with self._lock:
             out = []
             for g in sorted(self._g.values(), key=clave):
-                hechos = g["ficheros_hechos"] + g["fallidas"]
-                out.append({**g, "terminado": g["ficheros_total"] > 0 and hechos >= g["ficheros_total"]})
+                # `terminado` = todos los ficheros transferidos SIN ningún fallo (un PB con todo
+                # fallido ya NO es «terminado»). No es «subido»: eso solo lo dice `estado == ok`
+                # tras verificar contra el bucket (`verificar_por_pb`).
+                completo = (g["ficheros_total"] > 0 and g["fallidas"] == 0
+                            and g["ficheros_hechos"] >= g["ficheros_total"])
+                out.append({**g, "terminado": completo,
+                            "estado": PB_FALLO if g["fallidas"] > 0 else PB_EN_CURSO})
             return out
+
+
+PB_OK = "ok"
+PB_FALLO = "fallo"
+PB_SIN_VERIFICAR = "sin_verificar"
+PB_EN_CURSO = "en_curso"  # solo en vivo, antes de la verificación final
+
+
+_RE_RGB_BASE = re.compile(r"_w(?:_point\d+)?\.jpe?g$", re.IGNORECASE)  # par 1:1 de la térmica (la Z va aparte)
+_RE_TERM_BASE = re.compile(r"_t(?:_point\d+)?\.tiff?$", re.IGNORECASE)
+
+
+def contar_pares(rels) -> dict[str, dict]:
+    """`{PBn: {rgb, termica, rgb_base, termica_base}}` de rutas relativas al prefijo. `rgb`/`termica`
+    = cualquier imagen del tipo (presencia); `*_base` = las que forman el par 1:1 (RGB `_W` sin
+    `_CROP` y térmica `_T.tiff`) para cuadrar recuentos."""
+    out: dict[str, dict] = {}
+    for rel in rels:
+        t = cu.tipo_imagen(rel)
+        if t is None:
+            continue
+        pb = pb_de(rel)
+        if pb == GRUPO_GENERAL:
+            continue
+        d = out.setdefault(pb, {"rgb": 0, "termica": 0, "rgb_base": 0, "termica_base": 0, "rgb_crop": 0})
+        nombre = rel.rsplit("/", 1)[-1]
+        if t == cu.TIPO_RGB:
+            d["rgb"] += 1
+            d["rgb_crop"] += "_crop" in nombre.casefold()
+            d["rgb_base"] += bool(_RE_RGB_BASE.search(nombre))
+        else:
+            d["termica"] += 1
+            d["termica_base"] += bool(_RE_TERM_BASE.search(nombre))
+    return out
+
+
+def motivo_par(local: dict | None, bucket: dict | None, normal: bool) -> str:
+    """Regla de pares RGB+térmica 1:1 de UN PB: «» si cuadra; si no, el motivo («falta térmica»,
+    «falta RGB» o recuentos distintos), indicando dónde (local / bucket). El recuento solo se
+    exige en modo normal: en urgencia se sube la térmica `.tiff` y solo los `_CROP` del RGB."""
+    motivos = []
+    for donde, d in (("en local", local), ("en el bucket", bucket)):
+        if d is None:
+            continue
+        if d["rgb"] > 0 and d["termica"] == 0:
+            motivos.append(f"falta térmica {donde} (RGB {d['rgb']}, térmica 0)")
+        elif d["termica"] > 0 and d["rgb"] == 0:
+            if d is bucket and not normal and not (local or {}).get("rgb_crop", 0):
+                continue  # urgencia: el bucket solo lleva térmica y RGB `_CROP`; sin `_CROP` locales no hay RGB que exigir
+            motivos.append(f"falta RGB {donde} (térmica {d['termica']}, RGB 0)")
+        elif normal and d["rgb_base"] != d["termica_base"]:
+            motivos.append(f"recuentos RGB/térmica no cuadran {donde} (RGB {d['rgb_base']} vs térmica {d['termica_base']})")
+    return "; ".join(motivos)
+
+
+def verificar_por_pb(progreso: list[dict], items, frescos: dict | None, pref: str, *,
+                     locales=None, normal: bool = False) -> list[dict]:
+    """Estado FINAL por PB: `ok` solo con 0 fallidas, todos los ficheros hechos Y verificados en
+    el bucket (misma lógica que `inspeccionar_destino`: pendientes==0 y distintos==0 por clave
+    + tamaño). `fallo` si hay fallidas, pendientes o distintos. `sin_verificar` si no se pudo
+    listar el bucket (`frescos is None`) y no hay ya un fallo seguro. Nunca `ok` sin listado.
+
+    Regla de pares RGB+térmica (`motivo_par`): un PB con un tipo al que le falta el otro, o con
+    recuentos que no cuadran, en local (`locales` = TODA la selección del disco) o en el bucket,
+    es `fallo` aunque sus ficheros del plan estén perfectos. Los PB que solo aparecen en el
+    bucket o en local (fuera del plan) también salen, como fila `fallo`."""
+    rel = lambda k: k[len(pref):] if k.startswith(pref) else k  # noqa: E731
+    par_local = contar_pares(rel(it.remote) for it in (locales if locales is not None else items))
+    par_bucket = contar_pares(rel(k) for k in frescos) if frescos is not None else {}
+    progreso = list(progreso)
+    conocidos = {g["pb"] for g in progreso}
+    for pb in sorted((set(par_local) | set(par_bucket)) - conocidos, key=_clave_pb):
+        progreso.append({"pb": pb, "ficheros_hechos": 0, "ficheros_total": 0, "bytes_done": 0,
+                         "bytes_total": 0, "fallidas": 0})
+    bucket = {}
+    if frescos is not None:
+        bucket = {g["pb"]: g for g in _desglose_por_pb(items, frescos, pref) if g["locales"] > 0}
+    out = []
+    for g in progreso:
+        pb = g["pb"]
+        v = bucket.get(pb)
+        pend = v["pendientes"] if v else 0
+        dist = v["distintos"] if v else 0
+        faltan = max(0, g["ficheros_total"] - g["ficheros_hechos"] - g["fallidas"])
+        par = motivo_par(par_local.get(pb), par_bucket.get(pb) if frescos is not None else None, normal)
+        if g["fallidas"] > 0 or pend > 0 or dist > 0 or faltan > 0 or par:
+            estado = PB_FALLO
+        elif frescos is None:
+            estado = PB_SIN_VERIFICAR
+        else:
+            estado = PB_OK
+        out.append({**g, "terminado": estado == PB_OK, "estado": estado,
+                    "pendientes": pend, "distintos": dist, "sin_intentar": faltan, "motivo_par": par,
+                    "verificado": frescos is not None})
+    return out
 
 
 def _desglose(items, prefijo: str) -> tuple[dict, dict]:
@@ -750,6 +948,18 @@ class ResumenResultado:
     sin_terminar_n: int = 0  # filas del manifiesto aún pendiente/fallido/en_curso (organizar sin acabar)
     sin_terminar_pbs: list = field(default_factory=list)  # ["PB2", ...]
     manifiesto_error: str = ""
+    # Estado final por PB (`verificar_por_pb`): ok | fallo | sin_verificar. Vacío = no se verificó
+    # (cancelada / simulada / sin pasar por la verificación).
+    por_pb: list = field(default_factory=list)
+    errores_escaneo: list = field(default_factory=list)  # rutas ilegibles: fuera del plan
+    # `<destino>/LOGS/SIN_CLASIFICAR_<ts>.csv` con la lista COMPLETA de `sin_clasificar_lista`
+    # (el panel solo enseña los 10 primeros ejemplos). "" si no hizo falta o no se pudo escribir.
+    sin_clasificar_csv: str = ""
+
+    @property
+    def pbs_no_ok(self) -> list:
+        """PB que NO están verificados como subidos (fallo o sin verificar)."""
+        return [g for g in self.por_pb if g.get("estado") != PB_OK]
 
     @property
     def incompleta(self) -> bool:
@@ -766,7 +976,7 @@ class ResumenResultado:
         """Hay ficheros sin clasificar, PB/CSV que faltan o no se pudo comprobar el manifiesto."""
         return bool(self.sin_clasificar > 0 or self.pbs_faltantes or self.csv_faltantes
                     or self.csv_nombre_invalido or self.pb_sin_vuelo or self.sin_terminar_n > 0
-                    or self.manifiesto_error)
+                    or self.manifiesto_error or self.pbs_no_ok or self.errores_escaneo)
 
     @property
     def ok(self) -> bool:
@@ -776,7 +986,7 @@ class ResumenResultado:
     def reintentable(self) -> bool:
         """Repetir la subida puede arreglarlo (fallos de red/objetos); lo de completitud no."""
         return bool(self.fallidas or self.faltantes or self.cancelados or self.conflictos
-                    or not self.verificado)
+                    or not self.verificado or self.pbs_no_ok)
 
     @property
     def estado(self) -> str:
@@ -789,11 +999,20 @@ class ResumenResultado:
 
     def _motivo_completitud(self) -> str:
         partes = []
+        if self.errores_escaneo:
+            n = len(self.errores_escaneo)
+            partes.append(f"{n} ruta(s) que el escaneo no pudo leer (carpeta en uso o sin permiso) y quedan "
+                          f"fuera del plan: {'; '.join(self.errores_escaneo[:3])}.")
+        if self.pbs_no_ok:
+            partes.append(self._motivo_pbs())
         if self.sin_clasificar > 0:
             n = self.sin_clasificar
-            ej = "; ".join(f"{x['ruta']}: {x['motivo']}" for x in self.sin_clasificar_lista[:3])
+            ej = "; ".join(f"{x['ruta']}: {x['motivo']}" for x in self.sin_clasificar_lista[:10])
+            por_pb = sorted({x.get("pb") for x in self.sin_clasificar_lista if x.get("pb")})
+            resto = n - min(n, 10)
             partes.append(f"{n} {'fichero sin clasificar, no subido' if n == 1 else 'ficheros sin clasificar, no subidos'}"
-                          f"{' (' + ej + ')' if ej else ''}.")
+                          f"{' en ' + ', '.join(por_pb) if por_pb else ''}"
+                          f"{' (' + ej + (f'; +{resto} más' if resto else '') + ')' if ej else ''}.")
         if self.manifiesto_error:
             partes.append(f"{self.manifiesto_error}")
         if self.sin_terminar_n > 0:
@@ -812,6 +1031,27 @@ class ResumenResultado:
             nombres = ", ".join(n for ns in self.csv_nombre_invalido.values() for n in ns)
             partes.append(f"CSV con nombre que la Suite no reconoce: {nombres}.")
         return " ".join(partes)
+
+    def _motivo_pbs(self) -> str:
+        """Lista de PB que NO están subidos de verdad, con su número."""
+        trozos = []
+        for g in self.pbs_no_ok:
+            if g.get("estado") == PB_SIN_VERIFICAR:
+                trozos.append(f"{g['pb']} (sin verificar en el bucket)")
+                continue
+            det = []
+            if g.get("fallidas"):
+                det.append(f"{g['fallidas']} fallidas")
+            if g.get("pendientes"):
+                det.append(f"{g['pendientes']} no están en el bucket")
+            if g.get("distintos"):
+                det.append(f"{g['distintos']} con otro tamaño")
+            if g.get("sin_intentar"):
+                det.append(f"{g['sin_intentar']} sin subir")
+            if g.get("motivo_par"):
+                det.append(g["motivo_par"])
+            trozos.append(f"{g['pb']} ({', '.join(det) or 'incompleto'})")
+        return "PB sin subir completos: " + "; ".join(trozos) + "."
 
     def _motivo_bucket(self) -> str:
         if self.truncado:
@@ -854,6 +1094,9 @@ class ResumenResultado:
             "faltantes": len({f[0] for f in self.faltantes} | set(self.cancelados)),
             "faltantes_ejemplos": [list(f) for f in self.faltantes[:5]],
             "verificado": self.verificado, "truncado": self.truncado,
+            "por_pb": [dict(g) for g in self.por_pb],
+            "errores_escaneo": list(self.errores_escaneo),
+            "sin_clasificar_csv": self.sin_clasificar_csv,
             "metricas": self.metricas,
         }
 
@@ -884,7 +1127,8 @@ def subir_resultado(destino, inspeccion_id: int, modo: str, auth, *, proveedor=N
                     should_stop: Callable[[], bool] | None = None,
                     concurrency: int = cu.DEFAULT_CONCURRENCY, simular: bool = False,
                     subir=cu.upload_plan, forzar: bool = False,
-                    on_evento: Callable[[dict], None] | None = None) -> ResumenResultado:
+                    on_evento: Callable[[dict], None] | None = None,
+                    exigir_csv: bool = True) -> ResumenResultado:
     """Sube la salida organizada. Urgencia = solo urgentes; normal = urgentes y luego resto.
 
     Una sola cola: urgentes primero. Lo que el bucket ya tiene (mismo contenido) se
@@ -904,19 +1148,36 @@ def subir_resultado(destino, inspeccion_id: int, modo: str, auth, *, proveedor=N
     if not destino.is_dir():
         raise SubidaResultadoError("La carpeta de salida no existe.")
     destino, aviso_raiz = resolver_raiz(destino)
+    if not simular:
+        # ANTES de construir el plan (y de tocar la red): un plan armado a mitad de organizar
+        # se queda corto de PB enteros sin que nada lo note hasta la verificación final. Vale
+        # igual para la subida manual, la cola y la auto-subida (todas pasan por aquí). Sin
+        # forma de saltárselo en silencio: no hay flag para ignorarlo.
+        motivo_sin_terminar = organizado_sin_terminar(destino, exigir_csv)
+        if motivo_sin_terminar:
+            raise OrganizadoSinTerminarError(motivo_sin_terminar)
     proveedor = proveedor or ProveedorResultado(auth, inspeccion_id, forzar=forzar)
     prefijo = proveedor.prefijo_destino()
     sel = seleccionar(destino, prefijo)
     if aviso_raiz:
         sel.avisos.insert(0, aviso_raiz)
+    if not exigir_csv:
+        sel.avisos.append(AVISO_CSV_DESACTIVADO)
     (destino / NOMBRE_CARPETA_MANIFIESTO).mkdir(parents=True, exist_ok=True)
     manifest = cu.Manifest(destino / NOMBRE_CARPETA_MANIFIESTO / NOMBRE_MANIFIESTO_SUBIDA)
 
     resumen = ResumenResultado(modo=modo, prefijo=prefijo, avisos=list(sel.avisos),
                                sin_clasificar=sel.sin_clasificar,
-                               sin_clasificar_lista=list(sel.sin_clasificar_lista), simulado=simular)
+                               sin_clasificar_lista=list(sel.sin_clasificar_lista), simulado=simular,
+                               errores_escaneo=list(sel.errores_escaneo))
     resumen.urgentes.total = len(sel.urgentes)
     resumen.resto.total = len(sel.resto)
+    if sel.sin_clasificar and not simular:
+        try:
+            resumen.sin_clasificar_csv = escribir_sin_clasificar_csv(destino, sel.sin_clasificar_lista)
+        except OSError as exc:
+            logger.warning("resultado: no se pudo escribir el CSV de sin_clasificar: %s", exc)
+            resumen.avisos.append(f"No se pudo escribir el detalle de ficheros sin clasificar en LOGS/: {exc}")
 
     bytes_total = sum(it.size for it in sel.urgentes) + (
         sum(it.size for it in sel.resto) if modo == MODO_NORMAL else 0)
@@ -975,7 +1236,7 @@ def subir_resultado(destino, inspeccion_id: int, modo: str, auth, *, proveedor=N
             # Listado del bucket en vivo (objetos acumulados y páginas leídas).
             "listados": listado["listados"], "paginas": listado["paginas"],
             # Desglose por PB (carpeta PBn; sin PB → General).
-            "por_pb": por_pb.lista(),
+            "por_pb": resumen.por_pb or por_pb.lista(),
         })
 
     def _pagina(objetos: int, paginas: int) -> None:
@@ -1034,10 +1295,12 @@ def subir_resultado(destino, inspeccion_id: int, modo: str, auth, *, proveedor=N
         # PB (o General) cuyo contenido ya está entero en el bucket: lo anuncia Python.
         pend_remotos = {it.remote for lst in pend_por_grupo.values() for it in lst}
         todos_items = [it for _n, items in grupos for it in items]
+        tipos_pb = cu.tipos_por_pb(todos_items, prefijo)
         for etiqueta, remotes in _pbs_de(todos_items, prefijo):
             if not (set(remotes) & pend_remotos):
                 conj = set(remotes)
                 _evento({"kind": "pb_listo", "pb": etiqueta, "ficheros": len(conj),
+                         "tipos": tipos_pb.get(etiqueta, []),
                          "bytes": sum(it.size for it in todos_items if it.remote in conj)})
         pendientes = [it for lst in pend_por_grupo.values() for it in lst]
         if not pendientes:
@@ -1045,7 +1308,10 @@ def subir_resultado(destino, inspeccion_id: int, modo: str, auth, *, proveedor=N
         urg_remotes = {it.remote for it in pend_por_grupo.get("urgentes", [])}
         n_urg = len(urg_remotes)
         base = {n: getattr(resumen, n).hechos for n in pend_por_grupo}
-        plan = cu.UploadPlan(root=destino, items=pendientes, prefix=prefijo.strip("/"))
+        vuelos_pre, err_man = vuelos_del_manifiesto(destino)
+        fuera = [] if err_man else comprobar_pbs(vuelos_pre, sel.todos, None, prefijo, exigir_csv)[0]
+        plan = cu.UploadPlan(root=destino, items=pendientes, prefix=prefijo.strip("/"),
+                             errores_escaneo=list(sel.errores_escaneo), pbs_fuera_del_plan=fuera)
 
         def _stats(s: dict) -> None:
             hechos = int(s.get("files_done", 0))
@@ -1062,6 +1328,8 @@ def subir_resultado(destino, inspeccion_id: int, modo: str, auth, *, proveedor=N
         res = subir(plan, proveedor, concurrency=concurrency, manifest=manifest,
                     on_stats=_stats, should_stop=should_stop, remotos={},
                     urgentes=urg_remotes, on_evento=_evento)
+        if getattr(res, "verif_412_error", ""):
+            resumen.avisos.append(res.verif_412_error)
         fall = {f[0] for f in res.failed}
         env_prev[0] += int(getattr(res, "bytes_sent", 0) or 0)
         sub_prev[0] += int(res.uploaded)
@@ -1113,8 +1381,7 @@ def subir_resultado(destino, inspeccion_id: int, modo: str, auth, *, proveedor=N
                                         "pero el manifiesto no tiene imágenes hechas asignadas.")
         if not resumen.manifiesto_error:
             resumen.pb_sin_vuelo = sorted({f"PB{pb}" for pb, v in vuelos_man if not v})
-            resumen.pbs_faltantes, _ = comprobar_pbs(
-                vuelos_man, [*sel.urgentes, *sel.resto], None, prefijo)
+            resumen.pbs_faltantes, _ = comprobar_pbs(vuelos_man, sel.todos, None, prefijo, exigir_csv)
 
     # Verificación FRESCA contra el bucket: un `res.ok` solo dice que no hubo
     # excepciones. Se cruzan todos los items de los grupos de este modo (menos los
@@ -1128,21 +1395,32 @@ def subir_resultado(destino, inspeccion_id: int, modo: str, auth, *, proveedor=N
         except cu.ListadoTruncado as exc:
             logger.warning("verificación del resultado: %s", exc)
             resumen.truncado = True
-            return resumen
-        except Exception:  # noqa: BLE001 - no poder comprobar = no ok
             frescos = None
+        except Exception as exc:  # noqa: BLE001 - no poder comprobar = no ok
+            logger.warning("verificación del resultado: no se pudo listar el bucket: %s", exc)
+            frescos = None
+        # Estado final por PB (incluye los conflictos: un conflicto es un PB con `distintos`).
+        # TODO el árbol local (`sel.todos`), no solo lo que entró en el plan: una térmica
+        # sin clasificar (nombre/extensión que `clasificar` no reconoce) sigue contando como
+        # térmica presente en el disco a efectos de la pareja RGB+térmica (ver `tipo_imagen`).
+        resumen.por_pb = verificar_por_pb(
+            por_pb.lista(), todos_modo, frescos, prefijo.strip("/") + "/",
+            locales=sel.todos, normal=(modo == MODO_NORMAL))
+        if resumen.truncado:
+            return resumen
         if frescos is None:
             resumen.verificado = False
         else:
             resumen.faltantes = cu.faltantes_en_remoto(todos, frescos)
             if not resumen.manifiesto_error:
                 resumen.pbs_faltantes, resumen.csv_faltantes = comprobar_pbs(
-                    vuelos_man, [*sel.urgentes, *sel.resto], frescos, prefijo)
+                    vuelos_man, sel.todos, frescos, prefijo, exigir_csv)
                 resumen.csv_nombre_invalido = csv_nombre_no_reconocido(
                     resumen.csv_faltantes, frescos, prefijo)
                 # Los de nombre inválido tienen su propia lista: no salen también como «sin CSV».
                 resumen.csv_faltantes = [v for v in resumen.csv_faltantes
                                          if v not in resumen.csv_nombre_invalido]
+        emitir("verificando")
     return resumen
 
 
@@ -1169,7 +1447,7 @@ def _desglose_barato(items, remotos: dict) -> dict:
 
 def _clave_pb(g: str):
     m = _RE_PB.match(g)
-    return (0, int(m.group(1)), "") if m else (1, 0, g)
+    return (0, int(m.group(1)), g) if m else (1, 0, g)
 
 
 def _desglose_por_pb(items, remotos: dict, pref: str) -> list[dict]:

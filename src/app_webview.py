@@ -38,6 +38,7 @@ from atom_core import cancelacion
 from atom_core import cola_organizar
 from atom_core import cola_subidas
 from atom_core import estado_proceso
+from atom_core import historial_subidas
 from atom_core.credencial import (
     ESTADO_OK, ESTADO_SIN_CREDENCIAL, ESTADO_SIN_CONEXION,
     EstadoCredencial, clasificar,
@@ -3925,14 +3926,12 @@ class Api:
             reporter.progreso(s)
 
     @staticmethod
-    def _texto_pb_listo(pb: str) -> str:
-        """«PB3» -> «PB 3 listo para analizar»; «General» -> «Ficheros generales subidos»."""
-        import re as _re
-
-        m = _re.fullmatch(r"PB(\d+)", str(pb or ""), _re.IGNORECASE)
-        if m:
-            return f"PB {int(m.group(1))} listo para analizar"
-        return "Ficheros generales subidos y verificados"
+    def _texto_pb_listo(pb: str, tipos=()) -> str:
+        """«PB3» -> «PB 3 listo para analizar · subido: RGB»: el TIPO siempre va (un PB con solo RGB
+        no es un par RGB+térmica completo); «General» -> «Ficheros generales subidos»."""
+        from atom_core import cloud_upload as _cu
+        return _cu._texto_pb_listo(str(pb or ""), tipos) if pb and pb != "General" \
+            else "Ficheros generales subidos y verificados"
 
     def _on_evento_subida_lote(self, ev: dict) -> None:
         """`on_evento` de la subida de lote (solo Rust): `pb_listo` al log y a la UI.
@@ -3940,19 +3939,21 @@ class Api:
         estructurado y el log de subida."""
         if ev.get("kind") != "pb_listo":
             return
-        self._log_subida("%s", self._texto_pb_listo(ev.get("pb")))
+        self._log_subida("%s", self._texto_pb_listo(ev.get("pb"), ev.get("tipos") or ()))
         self._push_cloud({"kind": "pb_listo", "pb": ev.get("pb"),
-                          "ficheros": ev.get("ficheros"), "bytes": ev.get("bytes")})
+                          "ficheros": ev.get("ficheros"), "bytes": ev.get("bytes"),
+                          "tipos": ev.get("tipos") or []})
 
     def _on_evento_subida_resultado(self, ev: dict) -> None:
         """`on_evento` de la subida del resultado (solo Rust): aviso «PB 3 listo para analizar»."""
         if ev.get("kind") != "pb_listo":
             return
-        texto = self._texto_pb_listo(ev.get("pb"))
+        texto = self._texto_pb_listo(ev.get("pb"), ev.get("tipos") or ())
         self._log_subida("%s", texto)
         self._push_resultado({"kind": "aviso", "text": texto})
         self._push_resultado({"kind": "pb_listo", "pb": ev.get("pb"),
-                              "ficheros": ev.get("ficheros"), "bytes": ev.get("bytes")})
+                              "ficheros": ev.get("ficheros"), "bytes": ev.get("bytes"),
+                          "tipos": ev.get("tipos") or []})
 
     def _on_estado_resultado(self, reporter, e: dict) -> None:
         """`on_estado` de la subida del resultado: repinta el panel y late hacia la Suite.
@@ -4072,6 +4073,16 @@ class Api:
         except Exception:  # noqa: BLE001
             logger.debug("estado_proceso: no se pudo registrar %s", canal, exc_info=True)
 
+    def _historial_subida(self, resumen, modo, inspeccion_id, folder, error: str = "") -> None:
+        """Añade el run terminado al historial append-only. Un fallo se AVISA (nunca silencioso)."""
+        try:
+            historial_subidas.registrar(historial_subidas.entrada_de_resumen(
+                resumen, tipo=f"resultado:{modo}", inspeccion_id=inspeccion_id, destino=folder, error=error))
+        except Exception as exc:  # noqa: BLE001 - visible en la UI
+            logger.exception("historial de subidas: no se pudo registrar")
+            self._push_resultado({"kind": "aviso", "text": (
+                f"No se pudo guardar esta subida en el historial: {type(exc).__name__}: {exc}")})
+
     def proceso_actual(self) -> dict:
         """Todo lo que la pestaña «Proceso» necesita al montarse: la foto del estado
         vivo (`procesos`: organizar/resultado/crudos), qué hay vivo AHORA en memoria,
@@ -4082,9 +4093,16 @@ class Api:
         except Exception as exc:  # noqa: BLE001 - visible en la UI, nunca silencioso
             logger.exception("proceso_actual: no se pudo leer el estado")
             snap = {"procesos": {}, "avisos": [f"No se pudo leer el estado de procesos: {type(exc).__name__}: {exc}"]}
+        try:
+            historial, avisos_h = historial_subidas.leer(20)
+        except Exception as exc:  # noqa: BLE001
+            historial, avisos_h = [], [f"No se pudo leer el historial de subidas: {type(exc).__name__}: {exc}"]
+        if avisos_h:
+            snap = {**snap, "avisos": [*(snap.get("avisos") or []), *avisos_h]}
         return {
             "ok": True,
             "snapshot": snap,
+            "historial": historial,
             "vivo": {"organizar": bool(self._running), "resultado": bool(self._subiendo_resultado),
                      "crudos": bool(self._uploading)},
             "cola_subidas": self.cloud_pendientes(),
@@ -4620,6 +4638,7 @@ class Api:
                         folder, int(inspeccion_id), m, auth, on_estado=lambda e: self._on_estado_resultado(reporter, e),
                         on_evento=self._on_evento_subida_resultado,
                         should_stop=lambda: self._cancel_resultado, forzar=bool(forzar))
+                    self._historial_subida(resumen, m, inspeccion_id, folder)
                     sigue, motivo_resto = False, ""
                     if i < len(modos) - 1:
                         sigue, motivo_resto = sr.decidir_resto(resumen, self._encadenar_resto)
@@ -4713,10 +4732,12 @@ class Api:
                     f"Cola de subidas ilegible: {exc}. El estado del resultado en la cola "
                     "no se pudo guardar; revisa y vuelve a subir si hace falta.")})
             except sr.SubidaResultadoError as exc:
+                self._historial_subida(None, modo, inspeccion_id, folder, error=str(exc))
                 self._telemetria_resultado_fin(reporter, None, error=str(exc))
                 self._cola_nota_fallo(job_cola, str(exc), agotar=True)  # no se arregla reintentando
                 self._push_resultado({"kind": "error", "text": str(exc)})
             except Exception as exc:  # noqa: BLE001 - se reclasifica: solo auth/red se reintenta
+                self._historial_subida(None, modo, inspeccion_id, folder, error=f"{type(exc).__name__}: {exc}")
                 self._telemetria_resultado_fin(reporter, None, error=f"{type(exc).__name__}: {exc}")
                 clase = _clasificar_fallo_subida(exc)
                 if clase == "red":

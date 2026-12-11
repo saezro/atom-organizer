@@ -13,7 +13,7 @@ import pytest
 from atom_core import cloud_upload as cu
 from atom_core import rust_bridge
 from atom_core import subida_resultado as sr
-from atom_core.manifiesto import NOMBRE_CARPETA_MANIFIESTO, NOMBRE_FICHERO_MANIFIESTO
+from atom_core.manifiesto import Manifiesto, NOMBRE_CARPETA_MANIFIESTO, NOMBRE_FICHERO_MANIFIESTO
 from atom_core.rust_bridge import RustNoDisponible
 
 PREFIJO = "KL05/INSPECCIONES/TERMICA_MODULOS/2026/"
@@ -244,7 +244,7 @@ def test_pb_listo_linea_y_on_evento(tmp_path, monkeypatch):
                    manifest=cu.Manifest(tmp_path / "m.json"),
                    on_progress=lineas.append, on_evento=eventos.append)
     assert any("PB 3 listo para analizar" in l for l in lineas), lineas
-    assert ev_pb in eventos
+    assert any(e.get("pb") == "PB3" and e.get("ficheros") == 12 and "tipos" in e for e in eventos)
 
 
 def test_pb_general_listo_no_dice_pb_general(tmp_path, monkeypatch):
@@ -254,7 +254,7 @@ def test_pb_general_listo_no_dice_pb_general(tmp_path, monkeypatch):
     eventos = []
     cu.upload_plan(_plan(tmp_path, ARBOL), OAuthProv(), remotos={},
                    manifest=cu.Manifest(tmp_path / "m.json"), on_evento=eventos.append)
-    assert ev in eventos
+    assert any(ev.items() <= e.items() for e in eventos)
 
 
 # ---------------------------------------------------------------- 6 hecho.md5 / fallidos (DEPENDE 6k)
@@ -343,7 +343,9 @@ SALIDA = {
 def _arbol(raiz: Path):
     m = raiz / NOMBRE_CARPETA_MANIFIESTO / NOMBRE_FICHERO_MANIFIESTO
     m.parent.mkdir(parents=True, exist_ok=True)
-    m.write_bytes(b"x")
+    # Manifiesto REAL (sin filas pendiente/en_curso/fallido): `resolver_raiz` solo exige que
+    # el fichero exista, pero el pre-chequeo `organizado_sin_terminar` SÍ lo abre y lee.
+    Manifiesto(m).crear_esquema()
     for rel, datos in SALIDA.items():
         p = raiz / rel
         p.parent.mkdir(parents=True, exist_ok=True)

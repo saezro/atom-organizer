@@ -4908,6 +4908,11 @@ html.kiosk-modo body * {
 .sub-pb-barra { display: block; min-width: 6rem; height: 0.4rem; border-radius: 999rem; background: rgba(255, 255, 255, 0.06); overflow: hidden; }
 .sub-pb-barra i { display: block; height: 100%; background: rgba(238, 117, 58, 0.7); }
 .sub-pb-ok { color: #34d399; }
+.sub-pb-fallo { color: #f87171; font-weight: 600; }
+.sub-pb-ambar { color: #fbbf24; font-weight: 600; }
+.proceso-historial { display: flex; flex-direction: column; gap: 6px; }
+.proceso-historial summary { cursor: pointer; display: flex; gap: 10px; flex-wrap: wrap; align-items: baseline; }
+.proceso-historial [data-estado="incompleta"] > summary, .proceso-historial [data-estado="error"] > summary { color: #f87171; }
 
 /* Calendario: contenido adaptativo según alto real del bloque (completo >= 44 px, compacto >= 22, mínimo < 22). */
 .ri-vuelo-tit, .ri-vuelo-hora { text-overflow: ellipsis; }
