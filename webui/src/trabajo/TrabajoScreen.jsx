@@ -6,6 +6,7 @@ import PanelOrganizar from './PanelOrganizar'
 import ColaOrganizar from './ColaOrganizar'
 import PanelSubida from './PanelSubida'
 import PanelResultado from './PanelResultado'
+import PanelProceso from './PanelProceso'
 import useEstadilloAuto from './useEstadilloAuto'
 
 const ESTADILLO_OMITIDO = { rutas: [], listo: true, subiendo: false, subir: async () => {} }
@@ -35,7 +36,7 @@ export default function TrabajoScreen({ ready, running, onRun, onCloudStatusChan
   // elegida (cambiar de valor basta, no importa a qué).
   const [inspeccionReloadToken, setInspeccionReloadToken] = useState(0)
 
-  // Pestañas: «Organizar» (carpeta → inspección → estadillo → organizar aquí), «Subir sin
+  // Pestañas: «Proceso» (qué corre ahora y las colas), «Organizar» (carpeta → inspección → estadillo → organizar aquí), «Subir sin
   // organizar» (mismo formulario, las imágenes van a la nube tal cual) y «Subir resultado»
   // (subir al bucket la carpeta ya organizada, venga de organizar aquí o de antes).
   const [pestana, setPestana] = useState(destinoInicial === 'bucket' || destinoInicial === 'nube' ? 'sinorg' : 'organizar')
@@ -92,11 +93,16 @@ export default function TrabajoScreen({ ready, running, onRun, onCloudStatusChan
             )}
             {!subiendoResultado && actividad.error && <span className="seg-punto seg-punto-error" role="img" aria-label="Error en la última subida" />}
           </button>
+          <button type="button" role="tab" id="tab-proceso" aria-controls="panel-proceso"
+            aria-selected={pestana === 'proceso'} className={'seg-btn' + (pestana === 'proceso' ? ' active' : '')}
+            onClick={() => setPestana('proceso')}>
+            Proceso
+          </button>
         </nav>
       )}
 
       {/* Un solo formulario (carpeta, inspección, estadillo) para «Organizar» y «Subir sin organizar». */}
-      <div role="tabpanel" id="panel-trabajo" aria-labelledby={pestana === 'sinorg' ? 'tab-sinorg' : 'tab-organizar'} hidden={verOrganizer && pestana === 'subir'} className="trabajo-panel">
+      <div role="tabpanel" id="panel-trabajo" aria-labelledby={pestana === 'sinorg' ? 'tab-sinorg' : 'tab-organizar'} hidden={verOrganizer && (pestana === 'subir' || pestana === 'proceso')} className="trabajo-panel">
       <PasoCarpeta label="Carpeta del vuelo" value={carpeta} onChange={setCarpeta} disabled={ocupadoForm} />
       <PasoInspeccion
         ready={ready}
@@ -176,6 +182,13 @@ export default function TrabajoScreen({ ready, running, onRun, onCloudStatusChan
       )}
       </>)}
       </div>
+
+      {/* Solo montada con su pestaña: al montar pide el estado al backend (`proceso_actual`). */}
+      {verOrganizer && pestana === 'proceso' && (
+        <div role="tabpanel" id="panel-proceso" aria-labelledby="tab-proceso" className="trabajo-panel">
+          <PanelProceso />
+        </div>
+      )}
 
       {/* Siempre montada (oculta si no es su pestaña): conserva la gráfica y recibe la subida
           automática que se lanza al terminar de organizar aunque no se haya abierto. */}

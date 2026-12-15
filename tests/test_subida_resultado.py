@@ -3,6 +3,7 @@ automático. Todo con ficheros temporales y el GCS falso de `test_cloud_upload`:
 nunca red real."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -20,7 +21,23 @@ def _arbol(raiz: Path, ficheros: dict[str, bytes], manifiesto: bool = True) -> P
         m = raiz / NOMBRE_CARPETA_MANIFIESTO / NOMBRE_FICHERO_MANIFIESTO
         if not m.exists():
             m.parent.mkdir(parents=True, exist_ok=True)
-            m.write_bytes(b"x")
+            mf = Manifiesto(m)  # legible; una imagen hecha por cada (PB, vuelo) que lleve el árbol
+            mf.crear_esquema()
+            ej = mf.abrir_ejecucion("/origen", "3.4.115")
+            # Vuelo REAL de la carpeta del árbol (`PB<n>_V<m>/` o `PB<n>/V<m>/`), nunca vacío:
+            # así la completitud (CSV por vuelo) se evalúa de verdad. Los árboles con
+            # `CSVs/V1_meta.csv` (sin prefijo PB) NO son válidos para la Suite: sus tests
+            # comprueban el bucket (`ok_bucket`), no la completitud.
+            pbs = sorted({(x.group(1), x.group(2)) for k in ficheros
+                          if (x := re.match(r"(?:RGB|TERMICA)/PB(\w+?)/(?:PB\1_)?V(\w+)/", k))})
+            con = mf._conexion()
+            with con:
+                for i, (pb, vuelo) in enumerate(pbs):
+                    con.execute(
+                        "INSERT INTO imagenes (ruta_origen, clave, tipo, pb, vuelo, ruta_salida_original, "
+                        "unassigned, estado, ejecucion_id) VALUES (?,?,?,?,?,?,0,'hecho',?)",
+                        (f"/o/{i}", f"k{i}", "RGB", pb, vuelo, str(raiz / f"RGB/PB{pb}/x{i}.JPG"), ej))
+            mf.cerrar()
     for rel, datos in ficheros.items():
         p = raiz / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -138,14 +155,14 @@ def test_sin_ordenar_con_filas_fuera_del_destino_avisa(tmp_path):
     assert len(avisos) == 1 and "destino" in avisos[0].lower()
 
 
-def test_sin_ordenar_no_crea_shm_ni_wal_junto_al_manifiesto(tmp_path):
+def test_sin_ordenar_no_modifica_el_manifiesto(tmp_path):
     salida = tmp_path / "salida"
     _arbol(salida, {"SIN_ORDENAR/RGB/A_W.JPG": b"x"})
     _manifiesto_con_sin_ordenar(salida)
     db = salida / NOMBRE_CARPETA_MANIFIESTO / NOMBRE_FICHERO_MANIFIESTO
+    antes = db.read_bytes()
     sr.sin_ordenar_ultima_ejecucion(salida)
-    assert not Path(f"{db}-shm").exists()
-    assert not Path(f"{db}-wal").exists()
+    assert db.read_bytes() == antes  # solo lectura (respeta el -wal, no escribe)
 
 
 def test_sin_manifiesto_avisa_y_no_selecciona_nada(tmp_path):
@@ -188,7 +205,7 @@ def test_seleccionar_prefijo_sin_barra_final_y_tamanos(tmp_path):
 
 def test_seleccionar_sin_manifiesto_avisa_pero_selecciona_lo_demas(tmp_path):
     salida = tmp_path / "salida"
-    _arbol(salida, SALIDA_TIPICA)
+    _arbol(salida, SALIDA_TIPICA, manifiesto=False)
     sel = sr.seleccionar(salida, PREFIJO)
     assert len(sel.urgentes) == 5
     assert any("manifiesto" in a.lower() for a in sel.avisos)
@@ -338,7 +355,7 @@ def test_subir_urgencia_sube_solo_urgentes_y_no_pone_ifgeneration_en_sobrescribi
     subidos = sorted(c[0].removeprefix(PREFIJO) for c in prov.calls)
     assert subidos == ["CSVs/V1_location.csv", "CSVs/V1_meta.csv", "ESTADILLOS/e.xlsx",
                        "RGB/PB1/V1/A_W_CROP.JPG", "TERMICA/PB1/V1/A_T.tiff"]
-    assert r.ok and not r.cancelado
+    assert r.ok_bucket and not r.cancelado
     assert (r.urgentes.hechos, r.urgentes.total) == (5, 5)
     assert (r.resto.hechos, r.resto.total) == (0, 3)
     assert estados and estados[-1]["urgentes"] == {"hechos": 5, "total": 5}
@@ -352,11 +369,11 @@ def test_subir_normal_urgentes_antes_que_resto_y_segunda_pasada_no_resube(tmp_pa
     orden = [c[0].removeprefix(PREFIJO) for c in prov.calls]
     urg = {"TERMICA/PB1/V1/A_T.tiff", "RGB/PB1/V1/A_W_CROP.JPG", "CSVs/V1_meta.csv", "CSVs/V1_location.csv", "ESTADILLOS/e.xlsx"}
     assert set(orden[:5]) == urg and set(orden[5:]) == {"TERMICA/PB1/V1/A_T.JPG", "RGB/PB1/V1/A_W.JPG", "INDICE_KL05.xlsx"}
-    assert r1.ok and (r1.resto.hechos, r1.resto.total) == (3, 3)
+    assert r1.ok_bucket and (r1.resto.hechos, r1.resto.total) == (3, 3)
     # Segunda pasada: el bucket ya lo tiene todo -> no se abre ninguna sesión nueva.
     prov2 = ProveedorFalso(remotos=dict(_remoto(rel, d) for rel, d in SALIDA_PEQUENA.items()))
     r2 = sr.subir_resultado(tmp_path, 7, sr.MODO_NORMAL, auth=None, proveedor=prov2, concurrency=1)
-    assert prov2.calls == [] and r2.ok
+    assert prov2.calls == [] and r2.ok_bucket
     assert (r2.urgentes.hechos, r2.resto.hechos) == (5, 3)
 
 
@@ -368,7 +385,7 @@ def test_subir_tras_urgencia_normal_solo_completa_el_resto(tmp_path, gcs):
     r = sr.subir_resultado(tmp_path, 7, sr.MODO_NORMAL, auth=None, proveedor=prov, concurrency=1)
     assert sorted(c[0].removeprefix(PREFIJO) for c in prov.calls) == [
         "INDICE_KL05.xlsx", "RGB/PB1/V1/A_W.JPG", "TERMICA/PB1/V1/A_T.JPG"]
-    assert r.ok
+    assert r.ok_bucket
 
 
 def test_subir_csv_cambiado_se_sobrescribe_y_la_imagen_distinta_es_conflicto(tmp_path, gcs):
@@ -571,7 +588,7 @@ def test_faltante_en_bucket_es_incompleta(tmp_path, gcs):
 def test_todo_presente_es_ok(tmp_path, gcs):
     _arbol(tmp_path, SALIDA_PEQUENA)
     r = sr.subir_resultado(tmp_path, 7, sr.MODO_NORMAL, auth=None, proveedor=ProveedorFalso(), concurrency=1)
-    assert r.ok and r.faltantes == [] and r.verificado
+    assert r.ok_bucket and r.faltantes == [] and r.verificado
 
 
 def test_fallo_al_listar_tras_subir_no_es_ok(tmp_path, gcs):

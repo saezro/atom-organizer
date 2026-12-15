@@ -18,6 +18,8 @@ vi.mock('../bridge', () => ({
     resultadoPrechequeo: vi.fn().mockResolvedValue({ ok: true, checks: [] }),
     resultadoInspeccionarDestino: vi.fn().mockResolvedValue({ existe: false }),
     colaListar: vi.fn().mockResolvedValue({ ok: true, jobs: [], pausada: false }),
+    procesoActual: vi.fn().mockResolvedValue({ ok: true, vivo: {}, max_intentos: 3, snapshot: { procesos: {}, avisos: [] },
+      cola_subidas: { pendientes: [] }, cola_organizar: { ok: true, jobs: [] } }),
     colaEncolar: vi.fn().mockResolvedValue({ ok: true, job: { id: 'j1' }, avisos: [] }),
   },
   onProgress: () => () => {},
@@ -35,6 +37,7 @@ vi.mock('../bridge', () => ({
   isServerMode: () => false,
 }))
 import { act } from '@testing-library/react'
+import { api } from '../bridge'
 import TrabajoScreen from './TrabajoScreen'
 
 const emitir = (canal, detail) =>
@@ -50,6 +53,17 @@ describe('TrabajoScreen', () => {
     expect(screen.queryByText(/Organizar en este ordenador/i)).toBeNull()
     expect(screen.queryByText(/¿Qué hacemos con este trabajo\?/i)).toBeNull()
     expect(screen.getByText(/Elige antes la carpeta del vuelo/i)).toBeTruthy()
+  })
+
+  it('la pestaña Proceso se monta solo al abrirla y pide el estado al backend', async () => {
+    render(<TrabajoScreen ready running={false} onRun={() => {}} />)
+    expect(api.procesoActual).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('panel-proceso')).toBeNull()
+    fireEvent.click(screen.getByRole('tab', { name: 'Proceso' }))
+    expect(screen.getByRole('tab', { name: 'Proceso' })).toHaveAttribute('aria-selected', 'true')
+    expect(await screen.findByTestId('panel-proceso')).toBeTruthy()
+    await waitFor(() => expect(api.procesoActual).toHaveBeenCalledTimes(1))
+    expect(screen.getByRole('tab', { name: 'Organizar' })).toHaveAttribute('aria-selected', 'false')
   })
 
   it('la casilla de nube solo aparece en la pestaña Subir sin organizar', async () => {

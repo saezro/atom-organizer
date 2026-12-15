@@ -54,7 +54,7 @@ import utils as organizer_logger_mod  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def _subidas_log_aislado(tmp_path):
+def _subidas_log_aislado(tmp_path_factory):
     """El `subidas.log` de los tests nunca puede caer en el del usuario.
 
     `upload_plan` llama a `upload_log.get_logger()` sin argumentos, así que sin
@@ -65,11 +65,21 @@ def _subidas_log_aislado(tmp_path):
     from atom_core import upload_log
 
     upload_log._reset_para_tests()
-    upload_log.get_logger(tmp_path / "Logs-subidas")
+    # Fuera de `tmp_path`: si no, el log caería DENTRO de las carpetas de salida que los
+    # tests suben y contaría como «fichero sin clasificar».
+    upload_log.get_logger(tmp_path_factory.mktemp("Logs-subidas"))
     try:
         yield
     finally:
         upload_log._reset_para_tests()
+
+
+@pytest.fixture(autouse=True)
+def _estado_proceso_aislado(tmp_path, monkeypatch):
+    """La foto de estado vivo (`estado_proceso.json`) nunca cae en el `user_data_dir` real."""
+    from atom_core import estado_proceso
+
+    monkeypatch.setattr(estado_proceso, "_ruta_defecto", lambda: tmp_path / "estado_proceso.json")
 
 
 @pytest.fixture

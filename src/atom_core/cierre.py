@@ -434,6 +434,12 @@ PREFIJO_DUPLICADOS = "Duplicados SIN_ORDENAR: "
 PREFIJO_SIN_ORDENAR_NO_COMPROBABLE = "SIN_ORDENAR no comprobable: "
 PREFIJO_VIEJOS_SIN_BORRAR = "Viejos SIN_ORDENAR sin borrar: "
 PREFIJO_COHERENCIA_NO_COMPROBABLE = "Coherencia no comprobable: "
+PREFIJO_SIN_FICHERO = "Sin fichero en destino: "
+#: Aviso (ámbar, no error): filas `hecho` de tandas ANTERIORES (otro origen) sin fichero en destino.
+PREFIJO_SIN_FICHERO_ANTERIORES = "Sin fichero en tandas anteriores: "
+#: Ejemplos de `ruta: motivo` que se enseñan en la línea agrupada de «sin fichero en destino».
+#: El detalle COMPLETO sale por `verificar(..., detalle=...)` y va al CSV de avisos.
+MAX_EJEMPLOS_SIN_FICHERO = 3
 
 
 def contar_errores_extra(errores) -> int:
@@ -442,7 +448,7 @@ def contar_errores_extra(errores) -> int:
     marcas = tuple(PREFIJO_ERROR + m for m in (
         PREFIJO_COHERENCIA, PREFIJO_TERMICAS_PENDIENTES, PREFIJO_DUPLICADOS,
         PREFIJO_SIN_ORDENAR_NO_COMPROBABLE, PREFIJO_VIEJOS_SIN_BORRAR,
-        PREFIJO_COHERENCIA_NO_COMPROBABLE))
+        PREFIJO_COHERENCIA_NO_COMPROBABLE, PREFIJO_SIN_FICHERO))
     return sum(1 for p in errores if p.startswith(marcas))
 
 
@@ -678,8 +684,11 @@ def calcular_recuentos(manifiesto, cfg, filas_csv) -> "dict[tuple[str, str], dic
         hay_zoom=_hay_zoom_tanda(manifiesto, manifiesto.todas()))
 
 
-def verificar(manifiesto, cfg, recuentos_csv=None) -> list[str]:
+def verificar(manifiesto, cfg, recuentos_csv=None, detalle: "dict[str, list[str]] | None" = None) -> list[str]:
     """Compara el manifiesto contra lo que hay en disco.
+
+    `detalle` (opcional, salida): `{codigo: [una entrada por ruta]}` con el detalle COMPLETO
+    (p. ej. todas las rutas sin fichero) que no cabe en las líneas de problema; va al CSV de avisos.
 
     Devuelve la lista de problemas encontrados; vacía significa run correcto.
     Nunca lanza: un run con problemas se reporta, no se hunde el cierre por
@@ -715,10 +724,20 @@ def verificar(manifiesto, cfg, recuentos_csv=None) -> list[str]:
             f"siguen 'pendiente'/'en_curso': la fase T no las procesó (sin girar). "
             f"Ejemplo: {termicas_sin_procesar[0]['ruta_origen']}"
         )
-    if sin_terminar:
+    # Pendientes con vuelo/PB asignado: ERROR (rojo). `verificar` solo corre al cerrar un run que
+    # NO se canceló (la cancelación aborta antes con RunCancelado), así que son trabajo sin hacer.
+    # Las SIN asignar (sin vuelo) pueden quedar pendientes a propósito (fotos por colocar): aviso.
+    asignadas_sin_terminar = [f for f in sin_terminar if not f["unassigned"]]
+    sin_asignar_sin_terminar = [f for f in sin_terminar if f["unassigned"]]
+    if asignadas_sin_terminar:
         problemas.append(
-            f"{len(sin_terminar)} imagen(es) siguen 'pendiente'/'en_curso': el run "
-            f"se interrumpió antes de terminar. Ejemplo: {sin_terminar[0]['ruta_origen']}"
+            f"{PREFIJO_ERROR}{len(asignadas_sin_terminar)} imagen(es) siguen 'pendiente'/'en_curso': el run "
+            f"se interrumpió antes de terminar. Ejemplo: {asignadas_sin_terminar[0]['ruta_origen']}"
+        )
+    if sin_asignar_sin_terminar:
+        problemas.append(
+            f"{len(sin_asignar_sin_terminar)} imagen(es) sin asignar siguen 'pendiente'/'en_curso' (sin vuelo). "
+            f"Ejemplo: {sin_asignar_sin_terminar[0]['ruta_origen']}"
         )
 
     # 4b. Ninguna fila quedó 'fallido' (manifiesto.marcar_fallida): esas imágenes
@@ -768,8 +787,10 @@ def verificar(manifiesto, cfg, recuentos_csv=None) -> list[str]:
     # apply. Son operaciones de I/O puras (nada de CPU del intérprete), así
     # que van a un pool de hilos. `executor.map` conserva el orden de entrada,
     # así que la lista de problemas sale idéntica a la del bucle secuencial.
+    # Solo las filas de ESTE run son error: una fila `hecho` de una tanda anterior (otro origen) sin
+    # fichero es un aviso aparte, no tumba el run actual.
     por_comprobar = [
-        (fila["ruta_origen"], fila[campo])
+        (fila["ruta_origen"], fila[campo], _propia(fila))
         for fila in filas if fila["estado"] == "hecho"
         for campo in ("ruta_salida_original", "ruta_salida_crop", "ruta_salida_tiff")
         if fila[campo]
@@ -782,7 +803,7 @@ def verificar(manifiesto, cfg, recuentos_csv=None) -> list[str]:
         destino = str(getattr(cfg, "output_folder", "") or "").rstrip("/")
         destino = normalizar_ruta(destino) if destino else destino
         if es_uri_gcs(destino) and all(
-                normalizar_ruta(ruta).startswith(destino + "/") for _o, ruta in por_comprobar):
+                normalizar_ruta(ruta).startswith(destino + "/") for _o, ruta, _p in por_comprobar):
             try:
                 listado = listar_con_tamanos(destino)
             except Exception:  # noqa: BLE001 — sin listado: comprobación individual
@@ -791,9 +812,26 @@ def verificar(manifiesto, cfg, recuentos_csv=None) -> list[str]:
             listado = {normalizar_ruta(k): v for k, v in listado.items()}
         trabajadores = min(utils.max_io_workers(), len(por_comprobar))
         with ThreadPoolExecutor(max_workers=trabajadores) as executor:
-            for problema in executor.map(lambda par: _revisar_ruta(*par, listado), por_comprobar):
-                if problema is not None:
-                    problemas.append(problema)
+            resultados = list(executor.map(lambda par: _revisar_ruta(par[0], par[1], listado), por_comprobar))
+        for propias, prefijo, codigo, texto in (
+                (True, PREFIJO_ERROR + PREFIJO_SIN_FICHERO, "sin_fichero_destino",
+                 "imágenes sin fichero en destino ('hecho' en el manifiesto pero la ruta no existe o está vacía)"),
+                (False, PREFIJO_SIN_FICHERO_ANTERIORES, "sin_fichero_anteriores",
+                 "imágenes de tandas anteriores sin fichero en destino (no son de este run)")):
+            malas = [(o, p) for (o, _r, es_propia), p in zip(por_comprobar, resultados)
+                     if p is not None and es_propia == propias]
+            if not malas:
+                continue
+            # Unidad = IMÁGENES (una por fila del manifiesto), no rutas: una imagen puede tener hasta
+            # 3 salidas rotas. Las rutas van una a una en el detalle del CSV.
+            n_imagenes = len({o for o, _p in malas})
+            lista = [p for _o, p in malas]
+            if detalle is not None:
+                detalle[codigo] = lista
+            ejemplos = " | ".join(lista[:MAX_EJEMPLOS_SIN_FICHERO])
+            problemas.append(
+                f"{prefijo}{n_imagenes} {texto} [{len(lista)} rutas, detalle completo en el CSV de avisos]. "
+                f"Ejemplos: {ejemplos}")
 
     for (pb, vuelo), filas_vuelo in _agrupar_por_vuelo(filas).items():
 

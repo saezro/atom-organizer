@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import CalendarioHoras from './CalendarioHoras.jsx'
 import FotosLibres from './FotosLibres.jsx'
+import { agruparAvisos } from './textoCierre.js'
 import { textoConfianza, etiquetaVuelo, tramosLibres, vueloQueContiene } from './calendarioHoras.js'
 
 const distanciaTexto = (s) => (s == null ? '' : s < 120 ? `a ${s} s` : `a ${Math.round(s / 60)} min`)
+const MAX_AVISOS_VISIBLES = 3
 const mmss = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
 
 const pendientes0 = (rs) => rs.filter((r) => !r.aplicada)
@@ -91,9 +93,31 @@ export default function RevisionIndiceModal({ modelo, api, ahora = ahoraReal }) 
             AVISO: {enVuelo.length} {enVuelo.length === 1 ? 'tramo de fotos sin colocar cae' : 'tramos de fotos sin colocar caen'} dentro de la franja de un vuelo del estadillo; revisa las horas de cámara.
           </p>
         ) : null}
-        {(modelo.avisos ?? []).map((a, i) => (
-          <p key={i} className="pm-status warn ri-aviso" role="alert" data-testid="ri-aviso-dato">AVISO: {a}</p>
-        ))}
+        {(() => {
+          // Agrupados (texto igual salvo cifras) y con tope: el resto, plegado.
+          const grupos = agruparAvisos(modelo.avisos ?? [])
+          const visibles = grupos.slice(0, MAX_AVISOS_VISIBLES)
+          const resto = grupos.slice(MAX_AVISOS_VISIBLES)
+          return (
+            <>
+              {visibles.map((g, i) => (
+                <p key={i} className="pm-status warn ri-aviso" role="alert" data-testid="ri-aviso-dato">
+                  AVISO: {g.texto}{g.veces > 1 ? ` (×${g.veces})` : ''}
+                </p>
+              ))}
+              {resto.length > 0 && (
+                <details className="ri-avisos-mas" data-testid="ri-avisos-mas">
+                  <summary>+{resto.length} {resto.length === 1 ? 'tipo de aviso más' : 'tipos de aviso más'}</summary>
+                  {resto.map((g, i) => (
+                    <p key={i} className="pm-status warn ri-aviso" data-testid="ri-aviso-dato-extra">
+                      AVISO: {g.texto}{g.veces > 1 ? ` (×${g.veces})` : ''}
+                    </p>
+                  ))}
+                </details>
+              )}
+            </>
+          )
+        })()}
         {error ? <p className="pm-status err" role="alert">✗ {error}</p> : null}
 
         {sinPendientes ? (

@@ -682,6 +682,9 @@ function AppInterna() {
                   n_detalle_avisos: info.n_detalle_avisos,
                   tiff_no_verticales: info.tiff_no_verticales || [],
                   tiff_no_verticales_total: info.tiff_no_verticales_total,
+                  avisos: info.avisos || [],
+                  avisosCsv: info.avisos_csv || null,
+                  avisosCsvError: info.avisos_csv_error || null,
                   elapsed: info.elapsed,
                 }
               : { ok: true }

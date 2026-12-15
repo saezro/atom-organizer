@@ -37,6 +37,7 @@ from zoneinfo import ZoneInfo
 from atom_core import cancelacion
 from atom_core import cola_organizar
 from atom_core import cola_subidas
+from atom_core import estado_proceso
 from atom_core.credencial import (
     ESTADO_OK, ESTADO_SIN_CREDENCIAL, ESTADO_SIN_CONEXION,
     EstadoCredencial, clasificar,
@@ -1672,11 +1673,15 @@ class Api:
             time.sleep(paso)
         return True
 
+    _cerrando_por_actualizacion = False
+
     def _cerrar_para_actualizar(self) -> None:
         """Setup ya está lanzado: cerrar esta instancia limpiamente (destruir la
         ventana saca a `webview.start()` del loop y el proceso termina) para no
         depender de que Inno la mate. Si en 8 s sigue viva, salida dura: mejor
         eso que dejar QtWebEngineProcess bloqueando ficheros."""
+        self._cerrando_por_actualizacion = True  # `closing` no pide confirmación (ver `_confirmar_cierre`)
+
         def _cerrar() -> None:
             time.sleep(1.5)  # deja que el JS reciba el retorno de install_update
             try:
@@ -2702,8 +2707,13 @@ class Api:
         Antes el `if self._uploading` y el `self._uploading = True` estaban
         separados por segundos de trabajo (estadillos, lotes): la UI y el drenado
         de la cola podían arrancar dos subidas a la vez. `job_cola`: id del job de
-        `cola_subidas` que se drena; se descarta solo si la subida acaba bien (o
-        se cancela), así un fallo a mitad no lo pierde de la cola."""
+        `cola_subidas` que se drena; se descarta solo si la subida acaba bien. Un
+        fallo a mitad NO lo pierde de la cola, y una subida CANCELADA tampoco: el job
+        queda agotado (sin reintento automático, marcado `cancelada`) y visible en
+        «Proceso» para reintentarlo o quitarlo."""
+        r_lock = self._rechazo_destino_ocupado(folder)
+        if r_lock is not None:
+            return r_lock
         lock = self.__dict__.setdefault("_upload_reclamo_lock", threading.Lock())
         with lock:
             if self._uploading:
@@ -2835,6 +2845,8 @@ class Api:
 
         self._uploading = True
         self._cancel_upload = False
+        if job_cola is not None:
+            self.__dict__.setdefault("_jobs_subida_activos", set()).add(job_cola)
 
         def worker() -> None:
             plan = None
@@ -3081,6 +3093,8 @@ class Api:
                     self._log_subida(
                         "cloud_upload: fallo reportando a la Suite (%s)", exc_rep)
             finally:
+                if job_cola is not None:
+                    self.__dict__.setdefault("_jobs_subida_activos", set()).discard(job_cola)
                 self._uploading = False
 
         threading.Thread(target=worker, daemon=True).start()
@@ -4042,6 +4056,82 @@ class Api:
             if tmp_path is not None:
                 os.unlink(tmp_path)
 
+    # ---- estado vivo de los procesos («Proceso») ----------------------------
+    def _estado_proceso(self) -> "estado_proceso.EstadoProceso":
+        """Foto persistente del estado vivo; se crea al primer uso (y ahí los
+        procesos «en curso» huérfanos del arranque anterior pasan a `interrumpido`)."""
+        lock = self.__dict__.setdefault("_estado_proc_lock", threading.Lock())
+        with lock:
+            ep = self.__dict__.get("_estado_proc_obj")
+            if ep is None:
+                ep = estado_proceso.EstadoProceso()
+                self._estado_proc_obj = ep
+        return ep
+
+    def _registrar_estado(self, canal: str, detail: dict) -> None:
+        """Alimenta la foto desde `_push*`. Nunca lanza ni frena al proceso real."""
+        try:
+            self._estado_proceso().actualizar(canal, detail)
+        except Exception:  # noqa: BLE001
+            logger.debug("estado_proceso: no se pudo registrar %s", canal, exc_info=True)
+
+    def proceso_actual(self) -> dict:
+        """Todo lo que la pestaña «Proceso» necesita al montarse: la foto del estado
+        vivo (`procesos`: organizar/resultado/crudos), qué hay vivo AHORA en memoria,
+        la cola de subidas y la cola de organizar."""
+        try:
+            ep = self._estado_proceso()
+            snap = ep.snapshot()
+        except Exception as exc:  # noqa: BLE001 - visible en la UI, nunca silencioso
+            logger.exception("proceso_actual: no se pudo leer el estado")
+            snap = {"procesos": {}, "avisos": [f"No se pudo leer el estado de procesos: {type(exc).__name__}: {exc}"]}
+        return {
+            "ok": True,
+            "snapshot": snap,
+            "vivo": {"organizar": bool(self._running), "resultado": bool(self._subiendo_resultado),
+                     "crudos": bool(self._uploading)},
+            "cola_subidas": self.cloud_pendientes(),
+            "cola_organizar": self.cola_listar(consumir_avisos=False),
+            "max_intentos": MAX_INTENTOS_RESULTADO,  # a partir de aquí un resultado no se reintenta solo
+        }
+
+    def cola_subidas_quitar(self, job_id: str) -> dict:
+        """«Quitar» un trabajo de la cola de subidas (el operario decide dejar de intentarlo)."""
+        try:
+            if str(job_id) in self.__dict__.get("_jobs_subida_activos", set()):
+                return {"ok": False, "error": "Esa subida está en curso: cancélala antes de quitarla."}
+            if not cola_subidas.descartar(str(job_id)):
+                return {"ok": False, "error": "El trabajo ya no está en la cola."}
+            return {"ok": True}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def cola_subidas_reintentar(self, job_id: str) -> dict:
+        """«Reintentar»: intentos a 0 y se lanza el drenado (sube si hay sesión y red)."""
+        try:
+            if str(job_id) in self.__dict__.get("_jobs_subida_activos", set()):
+                return {"ok": False, "error": "Esa subida ya está en curso."}
+            if not cola_subidas.reiniciar(str(job_id)):
+                return {"ok": False, "error": "El trabajo ya no está en la cola."}
+            if self._credencial.actual()["estado"] != ESTADO_OK:
+                return {"ok": True, "lanzado": False,
+                        "aviso": "Sin sesión o sin conexión: queda en cola y saldrá al volver."}
+            self._lanzar_drenado()
+            return {"ok": True, "lanzado": True}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def _trabajo_en_curso(self) -> list[str]:
+        """Descripción de lo que está corriendo ahora (para confirmar el cierre)."""
+        out = []
+        if self._running:
+            out.append("organizando")
+        if self._subiendo_resultado:
+            out.append("subiendo el resultado al bucket")
+        if self._uploading:
+            out.append("subiendo ficheros sin organizar")
+        return out
+
     def cloud_pendientes(self) -> dict:
         try:
             return {"pendientes": cola_subidas.pendientes()}
@@ -4217,6 +4307,9 @@ class Api:
         for job in cola_subidas.pendientes():
             if job["id"] in vistos or job["id"] in bloqueados or not cola_subidas.listo(job):
                 continue
+            if (job.get("tipo") == cola_subidas.TIPO_RESULTADO
+                    and int(job.get("intentos", 0)) >= MAX_INTENTOS_RESULTADO):
+                continue  # agotado: sigue en la cola, solo sale con «Reintentar» (Proceso)
             if job.get("tipo") == cola_subidas.TIPO_RESULTADO:
                 r = self.resultado_subir(job["folder"], job.get("inspeccion_id"), "urgencia", True)
                 if r.get("started"):
@@ -4227,12 +4320,11 @@ class Api:
                 # `encolado` = sin conexión: tampoco (y se para el drenado).
                 if r.get("encolado"):
                     return None
-                if r.get("busy"):
+                if r.get("busy") or r.get("destino_ocupado"):
                     bloqueados.add(job["id"])
                 elif not r.get("sin_credencial"):
-                    n = cola_subidas.marcar_intento(job["id"], str(r.get("reason", "")))
-                    if n >= MAX_INTENTOS_RESULTADO:
-                        cola_subidas.descartar(job["id"])
+                    # Al llegar al tope NO se descarta: queda visible en «Proceso».
+                    cola_subidas.marcar_intento(job["id"], str(r.get("reason", "")))
                 continue
             r = self.cloud_upload(job["folder"], prefix=job["prefix"],
                                   inspeccion_id=job.get("inspeccion_id"),
@@ -4241,7 +4333,7 @@ class Api:
                 # Se descarta al TERMINAR bien (`_cola_subidas_cerrar`), no aquí:
                 # un fallo a mitad de subida no puede perder el job.
                 return job["id"]
-            if r.get("busy"):
+            if r.get("busy") or r.get("destino_ocupado"):
                 bloqueados.add(job["id"])
                 continue
             cola_subidas.marcar_intento(job["id"], str(r.get("reason", "")))
@@ -4254,6 +4346,7 @@ class Api:
         return {"ok": True}
 
     def _push_cloud(self, detail: dict) -> None:
+        self._registrar_estado("atom:cloud", detail)
         if not self._sink:
             return
         self._sink.dispatch("atom:cloud", detail)
@@ -4307,6 +4400,7 @@ class Api:
         threading.Thread(target=ciclo, daemon=True).start()
 
     def _push_resultado(self, detail: dict) -> None:
+        self._registrar_estado("atom:resultado", detail)
         if not self._sink:
             return
         self._sink.dispatch("atom:resultado", detail)
@@ -4425,6 +4519,18 @@ class Api:
         threading.Thread(target=worker, daemon=True).start()
         return {"started": True}
 
+    @staticmethod
+    def _rechazo_destino_ocupado(folder: str) -> dict | None:
+        """`{started: False, destino_ocupado: True, reason}` si `<folder>/.organizado/run.lock`
+        está tomado por un organizado en curso; `None` si el destino está libre."""
+        from atom_core import lock_destino
+        try:
+            lock_destino.comprobar_libre(str(folder))
+        except lock_destino.DestinoOcupado as exc:
+            logger.warning("subida rechazada, destino en uso: %s", exc)
+            return {"started": False, "destino_ocupado": True, "reason": str(exc)}
+        return None
+
     def resultado_subir(self, folder: str, inspeccion_id: int | None, modo: str = "urgencia",
                         seguir_en_normal: bool = False, forzar: bool = False) -> dict:
         """Sube la salida organizada a `plantas_pv_nl`. Progreso por `atom:resultado`.
@@ -4455,6 +4561,11 @@ class Api:
         if aviso_raiz:
             logger.info("resultado_subir: %s", aviso_raiz)
         folder = str(raiz)
+        # Destino a medio organizar (otro run tiene su `run.lock`): subirlo ahora
+        # mandaría un resultado incompleto. Se rechaza ANTES de encolar nada.
+        r_lock = self._rechazo_destino_ocupado(folder)
+        if r_lock is not None:
+            return r_lock
         # Credencial ANTES de abrir run/efectos: sin login no se crea nada.
         try:
             auth = self._get_auth()
@@ -4488,8 +4599,20 @@ class Api:
         def worker() -> None:
             resumen = None
             reporter = None
+            job_cola = None
             modos = [sr.MODO_URGENCIA, sr.MODO_NORMAL] if (modo == sr.MODO_URGENCIA and seguir_en_normal) else [modo]
             try:
+                # Se encola AL EMPEZAR (no solo al fallar): si la app muere o la subida
+                # acaba sin OK el trabajo sigue en la cola y se ve en «Proceso». Solo se
+                # descarta al terminar con `ok=True`.
+                try:
+                    job_cola = cola.encolar(str(folder), "@resultado", inspeccion_id,
+                                            tipo=cola.TIPO_RESULTADO)["id"]
+                    self.__dict__.setdefault("_jobs_subida_activos", set()).add(job_cola)
+                except cola.ColaIlegible as exc_cola:
+                    logger.error("resultado_subir: no se pudo encolar al empezar: %s", exc_cola)
+                    self._push_resultado({"kind": "aviso", "text": (
+                        f"Cola de subidas ilegible ({exc_cola}): si esta subida falla, NO quedará en la cola.")})
                 self._push_resultado({"kind": "start", "modo": modo, "resto": len(modos) > 1})
                 if forzar:
                     self._log_subida("subida resultado: modo: sobrescribir todo (forzar resubida) · %s · inspeccion %s",
@@ -4517,17 +4640,16 @@ class Api:
                     # No verificable: ni ok ni se re-encola (reintentar no lo arregla).
                     error_final = resumen.motivo_incompleto()
                     logger.warning("resultado_subir: %s", error_final)
-                    # Un job que ya estaba en cola se descarta: reintentar no lo
-                    # arregla y `drenar` lo relanzaría en cada arranque.
-                    for j in cola.pendientes():
-                        if j.get("tipo") == cola.TIPO_RESULTADO and j["folder"] == str(folder) and j.get("inspeccion_id") == inspeccion_id:
-                            cola.descartar(j["id"])
+                    # Reintentar no lo arregla: el job SE QUEDA en la cola (no está OK) pero
+                    # agotado, sin que `drenar` lo relance solo; el operario decide en «Proceso».
+                    if job_cola:
+                        cola.agotar(job_cola, error_final, MAX_INTENTOS_RESULTADO)
                     self._push_resultado({"kind": "error", "text": error_final})
                 elif resumen is not None and resumen.cancelado:
-                    # Cancelado por el usuario: sin reintento automático.
-                    for j in cola.pendientes():
-                        if j.get("tipo") == cola.TIPO_RESULTADO and j["folder"] == str(folder) and j.get("inspeccion_id") == inspeccion_id:
-                            cola.descartar(j["id"])
+                    # Cancelado por el usuario: sin reintento automático, pero el job no se
+                    # descarta (no terminó OK): queda agotado y visible en «Proceso».
+                    if job_cola:
+                        cola.agotar(job_cola, "Cancelada por el usuario.", MAX_INTENTOS_RESULTADO, cancelada=True)
                 elif (incompleta or (resumen is not None and not resumen.ok)) and not self._cancel_resultado:
                     # Faltan objetos (o fallidas/conflictos) (o no se pudo comprobar): el job queda en cola
                     # y el reintento (idempotente, `particionar` salta lo ya subido)
@@ -4540,9 +4662,9 @@ class Api:
                     if por_auth:
                         # 401/403 como `motivo` (no excepción): igual que el camino de
                         # excepción, no se encola y se pide sesión.
-                        cola.descartar(job["id"])
                         error_final = f"credencial rechazada: {msg}"
-                        logger.warning("resultado_subir: %s; no se encola", error_final)
+                        cola.agotar(job["id"], error_final, MAX_INTENTOS_RESULTADO)
+                        logger.warning("resultado_subir: %s; queda en cola sin reintento automático", error_final)
                         self._credencial.invalidar(error_final)
                         self._push_cloud({"kind": "session", "ok": False,
                                           "estado": ESTADO_SIN_CREDENCIAL, "text": error_final})
@@ -4556,8 +4678,16 @@ class Api:
                                        "reintento tras %ds", msg, espera)
                         self._marcar_sin_conexion("Sin conexión con la Suite")
                         self._push_resultado({"kind": "error", "text": MSG_SUBIDA_EN_COLA})
+                    elif not resumen.reintentable:
+                        # Solo falta completitud (sin clasificar, PB o CSV que faltan): repetir
+                        # la subida no lo arregla. Queda en la cola, visible y sin reintento solo.
+                        cola.agotar(job["id"], msg, MAX_INTENTOS_RESULTADO)
+                        error_final = f"subida incompleta: {msg}"
+                        logger.warning("resultado_subir: %s", error_final)
+                        self._push_resultado({"kind": "error", "text": error_final})
                     elif (intentos := cola.marcar_intento(job["id"], msg) or 1) >= MAX_INTENTOS_RESULTADO:
-                        cola.descartar(job["id"])
+                        # Tope de reintentos automáticos: NO se descarta (no está OK), queda
+                        # visible en «Proceso» con su último error.
                         error_final = (f"subida incompleta tras {intentos} intentos: {msg}")
                         logger.error("resultado_subir: %s", error_final)
                         self._push_resultado({"kind": "error", "text": error_final})
@@ -4587,6 +4717,7 @@ class Api:
                     "no se pudo guardar; revisa y vuelve a subir si hace falta.")})
             except sr.SubidaResultadoError as exc:
                 self._telemetria_resultado_fin(reporter, None, error=str(exc))
+                self._cola_nota_fallo(job_cola, str(exc), agotar=True)  # no se arregla reintentando
                 self._push_resultado({"kind": "error", "text": str(exc)})
             except Exception as exc:  # noqa: BLE001 - se reclasifica: solo auth/red se reintenta
                 self._telemetria_resultado_fin(reporter, None, error=f"{type(exc).__name__}: {exc}")
@@ -4607,7 +4738,8 @@ class Api:
                     self._push_resultado({"kind": "error", "text": MSG_SUBIDA_EN_COLA})
                 elif clase == "auth":
                     # 401/403/sesión: reintentar no lo arregla. No se encola: se pide sesión.
-                    logger.warning("resultado_subir: credencial rechazada (%s); no se encola", exc)
+                    logger.warning("resultado_subir: credencial rechazada (%s); sin reintento automático", exc)
+                    self._cola_nota_fallo(job_cola, str(exc), agotar=True)
                     self._credencial.invalidar(str(exc))
                     self._push_cloud({"kind": "session", "ok": False,
                                       "estado": ESTADO_SIN_CREDENCIAL, "text": str(exc)})
@@ -4615,8 +4747,11 @@ class Api:
                         f"{exc} Inicia sesión de nuevo para subir el resultado.")})
                 else:
                     logger.exception("resultado_subir falló")
+                    self._cola_nota_fallo(job_cola, f"{type(exc).__name__}: {exc}", agotar=True)
                     self._push_resultado({"kind": "error", "text": f"{type(exc).__name__}: {exc}"})
             finally:
+                if job_cola:
+                    self.__dict__.setdefault("_jobs_subida_activos", set()).discard(job_cola)
                 self._subiendo_resultado = False
 
         try:
@@ -4628,6 +4763,20 @@ class Api:
             self._push_resultado({"kind": "error", "text": msg})
             return {"started": False, "reason": msg}
         return {"started": True}
+
+    @staticmethod
+    def _cola_nota_fallo(job_id: str | None, error: str, *, agotar: bool = False) -> None:
+        """Anota el fallo en el job de la cola (suma intento, o lo agota si no se arregla
+        reintentando). Nunca lanza: va dentro de manejadores de error."""
+        if not job_id:
+            return
+        try:
+            if agotar:
+                cola_subidas.agotar(job_id, error, MAX_INTENTOS_RESULTADO)
+            else:
+                cola_subidas.marcar_intento(job_id, error)
+        except Exception:  # noqa: BLE001
+            logger.exception("no se pudo anotar el fallo en la cola de subidas")
 
     def _telemetria_resultado_iniciar(self, inspeccion_id, folder, modo=None):
         """Run `etapa="subida"` de la subida del resultado. `None` si no aplica. Fail-open.
@@ -4996,14 +5145,17 @@ class Api:
         """Dice al front que la lista cambió (evento `atom:progress` kind `cola`)."""
         self._push({"kind": "cola"})
 
-    def cola_listar(self) -> dict:
+    def cola_listar(self, consumir_avisos: bool = True) -> dict:
+        """Lista la cola. Los avisos se VACÍAN al leerlos (los recibe quien los pinta, la
+        `ColaOrganizar`); `consumir_avisos=False` los deja (lo usa `proceso_actual`)."""
         try:
             self._cola_asegurar_iniciada()
             return {"ok": True, "jobs": cola_organizar.listar(),
                     "pausada": self._cola_pausada,
                     "corriendo": self._cola_hilo is not None,
                     "job_actual": self._job_actual,
-                    "avisos": cola_organizar.tomar_avisos()}
+                    "avisos": (cola_organizar.tomar_avisos() if consumir_avisos
+                               else cola_organizar.ver_avisos())}
         except Exception as exc:  # noqa: BLE001 - se reenvía al front
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "jobs": []}
 
@@ -5175,18 +5327,26 @@ class Api:
         elif not done.get("status"):
             E.marcar(job_id, E.ERROR, error="El proceso terminó sin resultado.", resumen=extra.strip())
         else:
-            errores = int(done.get("errors") or 0)
-            avisos = int(done.get("warnings") or 0)
+            # UNA sola fuente (las categorías del recolector, igual que el modal): «N errores · M tipos
+            # de aviso». `errors`/`warnings` cuentan líneas y no se mezclan con ellas.
+            n_err = int(done["n_errores"]) if "n_errores" in done else int(done.get("errors") or 0)
+            n_avi = int(done["n_avisos"]) if "n_avisos" in done else int(done.get("warnings") or 0)
+            con_errores = done.get("status") == "errors" or n_err > 0
             partes = [f"{done.get('n_procesadas')} de {done.get('n_total')} imágenes"
                       if done.get("n_total") is not None else "Terminado"]
-            if errores:
-                partes.append(f"{errores} con error")
-            if avisos:
-                partes.append(f"{avisos} avisos")
+            if n_err:
+                partes.append(f"{n_err} {'error' if n_err == 1 else 'errores'}")
+            if n_avi:
+                partes.append(f"{n_avi} {'tipo de aviso' if n_avi == 1 else 'tipos de aviso'}")
             if done.get("elapsed") is not None:
                 partes.append(f"{done['elapsed']} s")
-            E.marcar(job_id, E.HECHO, resumen=(" · ".join(partes) + "." + extra),
-                     error=(f"{errores} imágenes con error" if errores else ""))
+            resumen = " · ".join(partes) + "." + extra
+            if con_errores:
+                # No es un HECHO limpio: estado `error` (reintentable, la subida no se encola).
+                E.marcar(job_id, E.ERROR, resumen=resumen,
+                         error="Terminado con errores: revisa el detalle del resultado y reintenta.")
+                return
+            E.marcar(job_id, E.HECHO, resumen=resumen)
             job = E.obtener(job_id)
             if job is not None and E.subir_al_terminar(job):
                 self._cola_subir_resultado(job_id, params or job.get("params") or {}, done)
@@ -5554,6 +5714,7 @@ class Api:
             self._control_fase = detail.get("data")
         elif kind == "error":
             self._control_ultimo_error = detail.get("text")
+        self._registrar_estado("atom:progress", detail)
         if not self._sink:
             return
         with self._push_lock:
@@ -6552,6 +6713,30 @@ def main() -> None:
         window.events.closing += _guardar_geometria_al_cerrar
     except Exception:
         logger.exception("No se pudo cablear la persistencia de geometría de ventana")
+
+    # Cerrar con trabajo en curso (organizando o subiendo) pierde progreso o deja la
+    # subida a medias: se avisa y se pide confirmación. En pywebview, devolver False
+    # desde `closing` cancela el cierre.
+    def _confirmar_cierre():
+        try:
+            if api._cerrando_por_actualizacion:
+                return True  # Setup ya está lanzado: un diálogo bloquearía la actualización
+            trabajo = api._trabajo_en_curso()
+            if not trabajo:
+                return True
+            texto = (f"Hay trabajo en curso ({' y '.join(trabajo)}). Si cierras ahora se "
+                     "interrumpe; lo ya subido se conserva y la subida pendiente seguirá en la "
+                     "cola. ¿Cerrar de todos modos?")
+            return bool(window.create_confirmation_dialog("ATOM Organizer", texto))
+        except Exception:  # noqa: BLE001 - un fallo del aviso no puede dejar la app sin poder cerrarse
+            logger.exception("No se pudo pedir confirmación de cierre con trabajo en curso")
+            return True
+
+    try:
+        window.events.closing += _confirmar_cierre
+        window.events.closed += lambda: api._estado_proceso().volcar()
+    except Exception:
+        logger.exception("No se pudo cablear la confirmación de cierre")
 
     # Comprobación de actualizaciones 3 s después del arranque. En modo --dev no
     # molesta (se corre desde fuente, la versión instalada no tiene sentido).

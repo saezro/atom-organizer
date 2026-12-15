@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { formatDuracion } from './formato.js'
 import { textoTerminadoConProblemas, textoTiffNoVerticales } from './textoCierre.js'
+import AvisosPanel from './AvisosPanel.jsx'
 
 // Modal de progreso por fases. Reemplaza la lluvia de "." por un checklist
 // estructurado con el nombre de la planta, la fase en curso + barra %, y el
@@ -362,6 +363,10 @@ export default function ProgressModal({
             <summary>⚠ {textoTiffNoVerticales(finished.tiff_no_verticales, finished.tiff_no_verticales_total)}</summary>
             <pre className="pm-log">{finished.tiff_no_verticales.join('\n')}</pre>
           </details>
+        )}
+
+        {finished && finished.avisos && finished.avisos.length > 0 && (
+          <AvisosPanel avisos={finished.avisos} csv={finished.avisosCsv} csvError={finished.avisosCsvError} />
         )}
 
         {/* Veredicto de cuello de botella (disco/CPU) del run completo. */}

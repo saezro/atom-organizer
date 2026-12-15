@@ -110,6 +110,32 @@ def adquirir(carpeta: str) -> LockDestino:
     return LockDestino(fd, ruta)
 
 
+def comprobar_libre(carpeta: str) -> None:
+    """`DestinoOcupado` si OTRO organizado tiene tomado el lock del destino. Sin efectos.
+
+    No crea `.organizado/` ni el fichero de lock ni escribe el propietario: si el
+    fichero no existe, nadie organiza ahí. Si existe, intenta tomarlo sin esperar y lo
+    suelta enseguida. Lo usan las subidas para no subir una carpeta a medio organizar."""
+    ruta = _ruta_lock(carpeta)
+    if not os.path.isfile(ruta):
+        return
+    try:
+        fd = os.open(ruta, os.O_RDWR | getattr(os, "O_BINARY", 0))
+    except OSError as exc:
+        raise DestinoOcupado(
+            f"No se puede comprobar si el destino está en uso ({ruta}): {exc}. "
+            "No se sube hasta poder comprobarlo.") from exc
+    try:
+        _bloquear(fd)
+    except OSError as exc:
+        os.close(fd)
+        raise DestinoOcupado(
+            "Este destino se está organizando ahora mismo "
+            f"({_quien_lo_tiene(ruta)}; bloqueo: {ruta}). "
+            "Espera a que termine de organizar antes de subirlo.") from exc
+    LockDestino(fd, ruta).liberar()
+
+
 def liberar(lock: LockDestino | None) -> None:
     if lock is not None:
         lock.liberar()

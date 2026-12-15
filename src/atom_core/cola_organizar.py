@@ -27,7 +27,7 @@ from zoneinfo import ZoneInfo
 # Misma sección crítica (threading.Lock + flock sobre `<fichero>.lock`) que la
 # cola de subidas: se reutiliza en vez de duplicar 60 líneas de locking.
 from atom_core.cola_subidas import (  # noqa: F401
-    ColaIlegible, _SeccionCritica, _escribir as _escribir_cola, _leer_lista_json, tomar_avisos)
+    ColaIlegible, _SeccionCritica, _escribir as _escribir_cola, _leer_lista_json, tomar_avisos, ver_avisos)
 
 NOMBRE_COLA = "cola_organizar.json"
 

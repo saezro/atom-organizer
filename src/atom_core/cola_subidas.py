@@ -91,6 +91,12 @@ def tomar_avisos() -> list[str]:
 _LOCK_AVISOS = threading.Lock()
 
 
+def ver_avisos() -> list[str]:
+    """Copia de los avisos pendientes SIN vaciarlos (los consume solo `tomar_avisos`)."""
+    with _LOCK_AVISOS:
+        return list(_AVISOS)
+
+
 def _leer_lista_json(ruta: Path, *, dormir=time.sleep) -> list:
     """Lee una lista JSON de cola con política segura.
 
@@ -214,6 +220,14 @@ def encolar(folder: str, prefix: str, inspeccion_id: int | None = None,
         job_id = _id_job(folder, prefix, tipo)
         for j in jobs:
             if j["id"] == job_id:
+                if j.get("cancelada"):
+                    # Relanzar un job cancelado: vuelve a estar vivo (sin marca ni intentos).
+                    j.pop("cancelada", None)
+                    j["intentos"] = 0
+                    j["intentos_red"] = 0
+                    j["no_antes"] = 0
+                    j["ultimo_error"] = ""
+                    _escribir(ruta, jobs)
                 return j
         job = {
             "id": job_id,
@@ -254,9 +268,49 @@ def marcar_intento(job_id: str, error: str = "", *, ruta: Path | None = None) ->
             if j["id"] == job_id:
                 j["intentos"] = int(j.get("intentos", 0)) + 1
                 j["ultimo_error"] = error
+                j.pop("cancelada", None)
                 _escribir(ruta, jobs)
                 return int(j["intentos"])
     return 0
+
+
+def agotar(job_id: str, error: str, tope: int, *, ruta: Path | None = None,
+           cancelada: bool = False) -> bool:
+    """Deja el job en la cola pero SIN reintento automático: `intentos` >= `tope` y el
+    motivo en `ultimo_error`. Un job no-OK nunca se descarta (lo ve el operario en
+    «Proceso» y decide reintentar o quitar). `cancelada=True` marca que lo paró el usuario
+    (la UI lo enseña como «Cancelada»). `False` si no existe."""
+    ruta = ruta or _ruta_cola()
+    with _SeccionCritica(ruta):
+        jobs = _leer(ruta)
+        for j in jobs:
+            if j["id"] == job_id:
+                j["intentos"] = max(int(j.get("intentos", 0)), int(tope))
+                j["ultimo_error"] = error
+                if cancelada:
+                    j["cancelada"] = True
+                else:
+                    j.pop("cancelada", None)
+                _escribir(ruta, jobs)
+                return True
+    return False
+
+
+def reiniciar(job_id: str, *, ruta: Path | None = None) -> bool:
+    """«Reintentar» manual: intentos a 0, sin backoff y sin último error. `False` si no existe."""
+    ruta = ruta or _ruta_cola()
+    with _SeccionCritica(ruta):
+        jobs = _leer(ruta)
+        for j in jobs:
+            if j["id"] == job_id:
+                j["intentos"] = 0
+                j["intentos_red"] = 0
+                j["no_antes"] = 0
+                j["ultimo_error"] = ""
+                j.pop("cancelada", None)
+                _escribir(ruta, jobs)
+                return True
+    return False
 
 
 BACKOFF_RED_BASE_S = 30

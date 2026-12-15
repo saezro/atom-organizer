@@ -1942,6 +1942,11 @@ def _avisar_paridad_tw(filas: list[FilaManifiesto], progress_callback, rgb: str 
     return huerfanas
 
 
+def _n_jpg_no_dji(no_dji) -> int:
+    """Cuántos de los ficheros no DJI son JPG: solo esos son un aviso; el resto es ruido (info)."""
+    return sum(1 for r, _m in no_dji if str(r).lower().endswith((".jpg", ".jpeg")))
+
+
 def _avisar_jpeg_sin_eoi(filas: list[FilaManifiesto], progress_callback) -> int:
     """AVISO con las JPG cuya cola no trae EOI útil (posible truncado en origen).
     Solo avisa: el descarte lo decide el decode de la fase de proceso."""
@@ -2994,7 +2999,8 @@ def construir_indice(
         nombres = ", ".join(os.path.basename(r) for r, _m in no_dji[:10])
         progress_callback.emit(
             f"\nAVISO: {len(no_dji)} ficheros no DJI ignorados (quedan en origen): "
-            f"{nombres}{'…' if len(no_dji) > 10 else ''}\n")
+            f"{nombres}{'…' if len(no_dji) > 10 else ''} "
+            f"[JPG: {_n_jpg_no_dji(no_dji)}]\n")
 
     dias_sin_estadillo = _dias_sin_estadillo(metadatos, ventanas)
     for dia, n_fotos in dias_sin_estadillo:

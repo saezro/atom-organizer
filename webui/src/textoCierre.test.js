@@ -50,3 +50,25 @@ describe('textoTerminadoConProblemas', () => {
     expect(textoTerminadoConProblemas({ kind: 'errors' })).toBe('✗ Terminado con 0 fallos')
   })
 })
+
+describe('textoTerminadoConProblemas con avisos estructurados', () => {
+  it('usa categorías, no líneas, y gana al detalle antiguo', () => {
+    const t = textoTerminadoConProblemas({
+      kind: 'warning', warnings: 999, detalle_avisos: ['a', 'b', 'c'], n_detalle_avisos: 999,
+      avisos: [{ severidad: 'aviso' }, { severidad: 'aviso' }],
+    })
+    expect(t).toBe('⚠ 2 tipos de aviso')
+  })
+})
+describe('textoTerminadoConProblemas: errores antes que avisos', () => {
+  it('status errors con solo categorías de aviso -> «✗ Terminado con N fallos»', () => {
+    const t = textoTerminadoConProblemas({
+      kind: 'errors', errors: 3, avisos: [{ severidad: 'aviso' }, { severidad: 'aviso' }],
+    })
+    expect(t).toBe('✗ Terminado con 3 fallos')
+  })
+  it('errors>0 aunque kind sea warning también es fallo', () => {
+    expect(textoTerminadoConProblemas({ kind: 'warning', errors: 1, avisos: [{ severidad: 'aviso' }] }))
+      .toBe('✗ Terminado con 1 fallo')
+  })
+})

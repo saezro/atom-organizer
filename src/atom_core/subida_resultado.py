@@ -140,11 +140,49 @@ def decidir_resto(resumen, encadenar: bool) -> tuple[bool, str]:
         return False, "Resto no lanzado: subida cancelada."
     if resumen.fallidas:
         return False, f"Resto no lanzado: urgentes con {len(resumen.fallidas)} fallos"
-    if not resumen.ok:
+    if not resumen.ok_bucket:
         return False, f"Resto no lanzado: urgentes incompletas ({resumen.motivo_incompleto()})"
     if not encadenar:
         return False, "Resto no lanzado: desmarcado por el usuario."
     return True, ""
+
+
+def _abrir_manifiesto_ro(ruta: Path) -> sqlite3.Connection:
+    """Conexión de solo lectura que RESPETA el `-wal` (sin `immutable`, que lo ignora y
+    ocultaría filas `hecho` si el organizar murió sin checkpoint). Error -> `sqlite3.Error`.
+
+    Destino de solo lectura: `mode=ro` falla («readonly database») al no poder crear el
+    `-shm`. Solo si NO hay `-wal` (o está vacío) no hay nada pendiente que ignorar y se
+    reintenta con `immutable=1`; con un `-wal` con datos se devuelve un error claro."""
+    try:
+        return _conectar_ro(f"{ruta.as_uri()}?mode=ro")
+    except sqlite3.OperationalError as exc:
+        # En un destino de solo lectura SQLite avisa con «readonly database» o, si ya hay un
+        # `-wal` que no puede abrir, «unable to open database file».
+        if not any(t in str(exc).lower() for t in ("readonly", "unable to open")):
+            raise
+    wal = ruta.with_name(ruta.name + "-wal")
+    try:
+        wal_con_datos = wal.is_file() and wal.stat().st_size > 0
+    except OSError as exc:
+        raise sqlite3.OperationalError(f"no se pudo comprobar {wal.name} ({exc})") from exc
+    if wal_con_datos:
+        raise sqlite3.OperationalError(MSG_WAL_SOLO_LECTURA)
+    return _conectar_ro(f"{ruta.as_uri()}?mode=ro&immutable=1")
+
+
+MSG_WAL_SOLO_LECTURA = "manifiesto con cambios sin consolidar en destino de solo lectura"
+
+
+def _conectar_ro(uri: str) -> sqlite3.Connection:
+    con = sqlite3.connect(uri, uri=True, timeout=5.0)
+    try:
+        con.execute("PRAGMA busy_timeout = 5000")
+        con.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()  # fuerza el fallo ya
+    except sqlite3.Error:
+        con.close()
+        raise
+    return con
 
 
 def sin_ordenar_ultima_ejecucion(destino: Path) -> tuple[set[str], list[str]]:
@@ -163,7 +201,7 @@ def sin_ordenar_ultima_ejecucion(destino: Path) -> tuple[set[str], list[str]]:
         return set(), ["Sin manifiesto del organizado: no se pueden subir las imágenes sin asignar."]
     filas: list = []
     try:
-        con = sqlite3.connect(f"{ruta.as_uri()}?mode=ro&immutable=1", uri=True, timeout=5.0)
+        con = _abrir_manifiesto_ro(ruta)
         try:
             filas = con.execute(
                 "SELECT ruta_salida_original, ruta_salida_crop, ruta_salida_tiff FROM imagenes "
@@ -188,6 +226,133 @@ def sin_ordenar_ultima_ejecucion(destino: Path) -> tuple[set[str], list[str]]:
         return rels, ["El manifiesto tiene imágenes sin asignar pero ninguna está bajo esta carpeta "
                       "(¿se movió el destino o cambió de unidad?): no se suben."]
     return rels, []
+
+
+_PB_GENERALES = frozenset({"GENERALES", "GENERAL", "FOTOS GENERALES", "FOTOS_GENERALES"})
+
+
+def vuelos_del_manifiesto(destino) -> tuple[list[tuple[str, str]], str]:
+    """`([(pb, vuelo)], error)` de las imágenes ya hechas y asignadas del manifiesto
+    (`imagenes.estado='hecho'`), sin el PB «generales» (no genera CSV). `vuelo` puede ser ''.
+
+    Sin `manifiesto.db` o ilegible NO se devuelve «nada que comprobar»: se devuelve un
+    `error` visible y quien llama no da la subida por buena."""
+    ruta = Path(destino) / NOMBRE_CARPETA_MANIFIESTO / NOMBRE_FICHERO_MANIFIESTO
+    if not ruta.is_file():
+        return [], (f"No existe {NOMBRE_CARPETA_MANIFIESTO}/{NOMBRE_FICHERO_MANIFIESTO} en el destino: "
+                    "no se puede comprobar que estén todos los PB.")
+    try:
+        con = _abrir_manifiesto_ro(ruta)
+        try:
+            filas = con.execute(
+                "SELECT DISTINCT pb, COALESCE(vuelo, '') FROM imagenes "
+                "WHERE estado = 'hecho' AND unassigned = 0 AND pb IS NOT NULL AND TRIM(pb) <> ''").fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        return [], f"No se pudo leer el manifiesto ({exc}): no se puede comprobar que estén todos los PB."
+    out = sorted({(str(pb).strip(), str(v).strip()) for pb, v in filas
+                  if str(pb).strip().upper() not in _PB_GENERALES})
+    return out, ""
+
+
+def imagenes_sin_terminar(destino) -> tuple[int, list[str], str]:
+    """`(n, pbs, error)` de las filas del manifiesto aún `pendiente`/`fallido`/`en_curso`
+    (un organizar cancelado o roto), sin el PB «generales». `pbs` = `["PB3", ...]` (las
+    filas sin PB, p. ej. sin asignar, cuentan en `n` pero no aportan nombre)."""
+    ruta = Path(destino) / NOMBRE_CARPETA_MANIFIESTO / NOMBRE_FICHERO_MANIFIESTO
+    try:
+        con = _abrir_manifiesto_ro(ruta)
+        try:
+            filas = con.execute(
+                "SELECT COALESCE(pb, ''), COUNT(*) FROM imagenes "
+                "WHERE estado IN ('pendiente', 'fallido', 'en_curso') GROUP BY pb").fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        return 0, [], f"No se pudo leer el manifiesto ({exc}): no se puede comprobar que el organizado terminó."
+    n = 0
+    pbs: set[str] = set()
+    for pb, c in filas:
+        pb = str(pb).strip()
+        if pb.upper() in _PB_GENERALES:
+            continue
+        n += int(c)
+        if pb:
+            pbs.add(pb)
+    orden = sorted(pbs, key=lambda x: (not x.isdigit(), int(x) if x.isdigit() else 0, x))
+    return n, [f"PB{p}" for p in orden], ""
+
+
+def _plan_con_pb(items, prefijo: str) -> bool:
+    """¿Alguna ruta del plan está bajo una carpeta `PB…` (imágenes de un PB)?"""
+    pref = prefijo.strip("/") + "/"
+    for it in items:
+        rel = it.remote[len(pref):] if it.remote.startswith(pref) else it.remote
+        if any(c.upper().startswith("PB") for c in rel.split("/")[:-1]):
+            return True
+    return False
+
+
+def comprobar_pbs(vuelos, items, frescos: dict | None, prefijo: str) -> tuple[list[str], list[str]]:
+    """`(pbs_faltantes, csv_faltantes)` del organizado frente a lo que se sube.
+
+    - PB del manifiesto sin ninguna carpeta `PB<n>`/`PB<n>_…` en las rutas del plan.
+    - Vuelo `PB<n>_V<m>` sin `CSVs/PB<n>_V<m>_meta.csv` ni `_location.csv` en el bucket
+      (`frescos` = listado fresco tras subir; `None` = no comprobable, no se mira).
+    Misma regla que la Suite (`lib/gcs/vuelos.js`): sin esos CSV el PB no aparece."""
+    pref = prefijo.strip("/") + "/"
+    comps: set[str] = set()  # componentes de carpeta completos (un PB puede llevar `_`)
+    hijos: set[tuple[str, str]] = set()  # (carpeta padre, carpeta de vuelo) en minúsculas
+    for it in items:
+        rel = it.remote[len(pref):] if it.remote.startswith(pref) else it.remote
+        carpetas = [comp.casefold() for comp in rel.split("/")[:-1]]
+        comps.update(carpetas)
+        hijos.update(zip(carpetas, carpetas[1:]))
+
+    def _hay_pb(pb: str) -> bool:
+        # Carpetas reales (`indice._nombre_carpeta_vuelo`): `PB<pb>`, `PB<pb>_V<n>[_<sufijo>]` o,
+        # con `include_v=False` (gui.py), la legacy `PB<pb>_<n>[_<sufijo>]`. La legacy solo cuenta
+        # BAJO la carpeta `PB<pb>` (si no, `PB1_2` sería ambiguo con el PB «1_2»).
+        base = f"pb{pb}".casefold()
+        if any(c == base or c.startswith(base + "_v") for c in comps):
+            return True
+        legacy = re.compile(rf"^{re.escape(base)}_\d+(?:_.*)?$")
+        return any(padre == base and legacy.match(c) for padre, c in hijos)
+    pbs = sorted({pb for pb, _v in vuelos}, key=lambda x: (not x.isdigit(), int(x) if x.isdigit() else 0, x))
+    pbs_falta = [f"PB{pb}" for pb in pbs if not _hay_pb(pb)]
+    csv_falta: list[str] = []
+    if frescos is not None:
+        base = (pref + "CSVs/").casefold()
+        nombres = {k.casefold()[len(base):] for k in frescos
+                   if k.casefold().startswith(base) and "/" not in k[len(base):]}
+        for pb, v in vuelos:
+            if not v or f"PB{pb}" in pbs_falta:
+                continue  # un PB que falta entero ya se avisa como PB
+            et = f"PB{pb}_V{v}".casefold()
+            if f"{et}_meta.csv" not in nombres and f"{et}_location.csv" not in nombres:
+                csv_falta.append(f"PB{pb}_V{v}")
+    return pbs_falta, csv_falta
+
+
+def csv_nombre_no_reconocido(vuelos_csv, frescos: dict | None, prefijo: str) -> dict[str, list[str]]:
+    """Para cada vuelo (`PB1_V1`) sin CSV válido, los CSV del bucket que SÍ lo nombran pero con
+    un nombre que la Suite no reconoce (`PB1_V1_<fecha>_meta.csv`, `<fecha>_PB1_V1_meta.csv`):
+    su regex exige `^PB.+?_V\\d+_(meta|location).csv$` exacto."""
+    if not frescos:
+        return {}
+    base = prefijo.strip("/") + "/CSVs/"
+    nombres = [k[len(base):] for k in frescos
+               if k.casefold().startswith(base.casefold()) and "/" not in k[len(base):]
+               and k.casefold().endswith(".csv")]
+    out: dict[str, list[str]] = {}
+    for etq in vuelos_csv:
+        pat = re.compile(rf"(^|_){re.escape(etq)}(_|\.)", re.I)
+        malos = sorted(n for n in nombres if pat.search(n)
+                       and n.casefold().endswith(("_meta.csv", "_location.csv")))
+        if malos:
+            out[etq] = malos
+    return out
 
 
 @dataclass
@@ -574,6 +739,17 @@ class ResumenResultado:
     # Métricas de la pasada: {duracion_s, urgentes|resto: {subidos, omitidos, pendientes,
     # bytes_subidos, bytes_omitidos, por_tipo, vuelos}, conflictos_n}.
     metricas: dict = field(default_factory=dict)
+    # Completitud frente a lo que el organizado detectó (manifiesto.db): PB (`PB3`) con
+    # imágenes hechas que no están en el plan, vuelos (`PB3_V1`) sin `CSVs/<vuelo>_meta|location.csv`
+    # en el bucket (la Suite no muestra un PB sin ellos) y, si el manifiesto no se pudo
+    # leer, el motivo (nunca se da OK sin poder comprobarlo).
+    pbs_faltantes: list = field(default_factory=list)
+    csv_faltantes: list = field(default_factory=list)
+    csv_nombre_invalido: dict = field(default_factory=dict)  # {"PB1_V1": ["<nombre>.csv"]}
+    pb_sin_vuelo: list = field(default_factory=list)  # ["PB3"]: fila hecha sin vuelo, CSV no verificable
+    sin_terminar_n: int = 0  # filas del manifiesto aún pendiente/fallido/en_curso (organizar sin acabar)
+    sin_terminar_pbs: list = field(default_factory=list)  # ["PB2", ...]
+    manifiesto_error: str = ""
 
     @property
     def incompleta(self) -> bool:
@@ -581,11 +757,63 @@ class ResumenResultado:
         return bool(self.faltantes or self.cancelados or not self.verificado or self.truncado)
 
     @property
-    def ok(self) -> bool:
+    def ok_bucket(self) -> bool:
+        """Lo que se intentó subir quedó en el bucket (sin contar la completitud)."""
         return not (self.cancelado or self.fallidas or self.conflictos or self.incompleta)
+
+    @property
+    def falta_completitud(self) -> bool:
+        """Hay ficheros sin clasificar, PB/CSV que faltan o no se pudo comprobar el manifiesto."""
+        return bool(self.sin_clasificar > 0 or self.pbs_faltantes or self.csv_faltantes
+                    or self.csv_nombre_invalido or self.pb_sin_vuelo or self.sin_terminar_n > 0
+                    or self.manifiesto_error)
+
+    @property
+    def ok(self) -> bool:
+        return self.ok_bucket and not self.falta_completitud
+
+    @property
+    def reintentable(self) -> bool:
+        """Repetir la subida puede arreglarlo (fallos de red/objetos); lo de completitud no."""
+        return bool(self.fallidas or self.faltantes or self.cancelados or self.conflictos
+                    or not self.verificado)
+
+    @property
+    def estado(self) -> str:
+        return "cancelada" if self.cancelado else "ok" if self.ok else "incompleta"
 
     def motivo_incompleto(self) -> str:
         """Texto para log/UI/telemetría: cuántos faltan y unos ejemplos."""
+        partes = [t for t in (self._motivo_bucket(), self._motivo_completitud()) if t]
+        return " ".join(partes) or "Subida no completada."
+
+    def _motivo_completitud(self) -> str:
+        partes = []
+        if self.sin_clasificar > 0:
+            n = self.sin_clasificar
+            ej = "; ".join(f"{x['ruta']}: {x['motivo']}" for x in self.sin_clasificar_lista[:3])
+            partes.append(f"{n} {'fichero sin clasificar, no subido' if n == 1 else 'ficheros sin clasificar, no subidos'}"
+                          f"{' (' + ej + ')' if ej else ''}.")
+        if self.manifiesto_error:
+            partes.append(f"{self.manifiesto_error}")
+        if self.sin_terminar_n > 0:
+            n = self.sin_terminar_n
+            lista = f" ({', '.join(self.sin_terminar_pbs)})" if self.sin_terminar_pbs else ""
+            partes.append(f"{n} {'imagen sin terminar' if n == 1 else 'imágenes sin terminar'} de organizar{lista}.")
+        for pb in self.pb_sin_vuelo:
+            partes.append(f"{pb} sin vuelo en el manifiesto: no se puede verificar su CSV.")
+        if self.pbs_faltantes:
+            partes.append(f"Faltan PB detectados al organizar que no están en la subida: {', '.join(self.pbs_faltantes)}.")
+        sin_csv = [v for v in self.csv_faltantes if v not in self.csv_nombre_invalido]
+        if sin_csv:
+            partes.append("Sin CSV meta/location en el bucket (la Suite no los mostrará): "
+                          f"{', '.join(sin_csv)}.")
+        if self.csv_nombre_invalido:
+            nombres = ", ".join(n for ns in self.csv_nombre_invalido.values() for n in ns)
+            partes.append(f"CSV con nombre que la Suite no reconoce: {nombres}.")
+        return " ".join(partes)
+
+    def _motivo_bucket(self) -> str:
         if self.truncado:
             return ("El bucket tiene demasiados objetos para comprobarlo (listado truncado): "
                     "la subida no es verificable.")
@@ -595,7 +823,7 @@ class ResumenResultado:
         total = {f[0] for f in self.faltantes} | set(self.cancelados) | fall
         n = len(total)
         if n == 0:
-            return "Subida no completada."
+            return ""
         ej = "; ".join(f"{r}: {m}" for r, m in self.faltantes[:3])
         if fall:
             # Con fallidas la subida se corta: lo demás ni se intentó.
@@ -608,7 +836,14 @@ class ResumenResultado:
 
     def a_dict(self) -> dict:
         return {
-            "ok": self.ok, "cancelled": self.cancelado, "simulado": self.simulado,
+            "ok": self.ok, "estado": self.estado,
+            "motivo": "" if self.ok else self.motivo_incompleto(),
+            "pbs_faltantes": list(self.pbs_faltantes), "csv_faltantes": list(self.csv_faltantes),
+            "csv_nombre_invalido": {k: list(v) for k, v in self.csv_nombre_invalido.items()},
+            "pb_sin_vuelo": list(self.pb_sin_vuelo),
+            "sin_terminar": {"n": self.sin_terminar_n, "pbs": list(self.sin_terminar_pbs)},
+            "manifiesto_error": self.manifiesto_error,
+            "cancelled": self.cancelado, "simulado": self.simulado,
             "modo": self.modo, "prefix": self.prefijo,
             "urgentes": {"hechos": self.urgentes.hechos, "total": self.urgentes.total},
             "resto": {"hechos": self.resto.hechos, "total": self.resto.total},
@@ -863,6 +1098,24 @@ def subir_resultado(destino, inspeccion_id: int, modo: str, auth, *, proveedor=N
         resumen.metricas["bytes_enviados"] = env_prev[0]
         manifest.flush()  # `subir` puede ser ajeno a `upload_plan`: flush final siempre
 
+    # Completitud: PB que el organizado detectó (manifiesto.db) frente a lo que se sube.
+    vuelos_man: list = []
+    if not simular and not resumen.cancelado:
+        vuelos_man, resumen.manifiesto_error = vuelos_del_manifiesto(destino)
+        if not resumen.manifiesto_error:
+            resumen.sin_terminar_n, resumen.sin_terminar_pbs, resumen.manifiesto_error = \
+                imagenes_sin_terminar(destino)
+        if not resumen.manifiesto_error and not vuelos_man and _plan_con_pb([*sel.urgentes, *sel.resto], prefijo):
+            # Sin filas `hecho` asignadas pero el plan sí lleva carpetas PB: no se puede
+            # comprobar nada y darlo por bueno ocultaría PB ausentes. (Sin PB en el plan,
+            # p. ej. destino solo con GENERALES, [] es legítimo.)
+            resumen.manifiesto_error = ("Manifiesto sin PBs registrados: el plan tiene carpetas PB "
+                                        "pero el manifiesto no tiene imágenes hechas asignadas.")
+        if not resumen.manifiesto_error:
+            resumen.pb_sin_vuelo = sorted({f"PB{pb}" for pb, v in vuelos_man if not v})
+            resumen.pbs_faltantes, _ = comprobar_pbs(
+                vuelos_man, [*sel.urgentes, *sel.resto], None, prefijo)
+
     # Verificación FRESCA contra el bucket: un `res.ok` solo dice que no hubo
     # excepciones. Se cruzan todos los items de los grupos de este modo (menos los
     # conflictos, que ya hacen la subida no-ok y a propósito no se suben).
@@ -882,6 +1135,14 @@ def subir_resultado(destino, inspeccion_id: int, modo: str, auth, *, proveedor=N
             resumen.verificado = False
         else:
             resumen.faltantes = cu.faltantes_en_remoto(todos, frescos)
+            if not resumen.manifiesto_error:
+                resumen.pbs_faltantes, resumen.csv_faltantes = comprobar_pbs(
+                    vuelos_man, [*sel.urgentes, *sel.resto], frescos, prefijo)
+                resumen.csv_nombre_invalido = csv_nombre_no_reconocido(
+                    resumen.csv_faltantes, frescos, prefijo)
+                # Los de nombre inválido tienen su propia lista: no salen también como «sin CSV».
+                resumen.csv_faltantes = [v for v in resumen.csv_faltantes
+                                         if v not in resumen.csv_nombre_invalido]
     return resumen
 
 
