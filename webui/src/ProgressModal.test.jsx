@@ -253,6 +253,14 @@ describe('ProgressModal — fallos por fase', () => {
     expect(det.textContent).toMatch(/b\.tiff/)
   })
 
+  it('tiff_no_verticales truncada: muestra el total y cuántas se ven', () => {
+    renderModal({
+      finished: { ok: true, warn: true, kind: 'warning', warnings: 0, elapsed: 5,
+        tiff_no_verticales: ['/o/a.tiff (640x512)'], tiff_no_verticales_total: 450 },
+    })
+    expect(screen.getByText(/450 TIFF no quedaron en vertical \(mostrando 1\)/)).toBeTruthy()
+  })
+
   it('sin tiff_no_verticales no pinta el bloque', () => {
     const { container } = renderModal({ finished: { ok: true, elapsed: 5, tiff_no_verticales: [] } })
     expect(container.querySelector('.pm-tiff-no-verticales')).toBeNull()

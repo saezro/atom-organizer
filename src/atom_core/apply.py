@@ -1631,24 +1631,36 @@ def _convertir_una_termica(fila: dict, cfg, pipeline_obj, exiftool_exe: str, dji
             shutil.rmtree(staging_salida, ignore_errors=True)
 
 
-def _verificar_orientacion_tiff(manifiesto, cfg, progress_callback, progress_summarize) -> list:
-    """Al cerrar el apply: las TIFF deben quedar verticales (h>w, lo que esperan los
-    modelos). El manifiesto puede traer `angulo_giro`=0 (indice.py, sin_colocar.py; caso
-    PICON II PB1_V1), asi que la fuente de verdad es la orientacion real del fichero.
-    - `cfg.orientacion` vacia o 'Vertical' (modo por defecto): se verifican TODAS las TIFF
-      hechas en el run, sea cual sea su `angulo_giro`.
-    - Otra orientacion: solo las filas con `angulo_giro` 90/270 (criterio anterior).
+def _valor_fila(fila, clave):
+    """`fila[clave]` tolerando dicts sin la clave y sqlite3.Row sin la columna."""
+    try:
+        return fila[clave]
+    except (KeyError, IndexError):
+        return None
+
+
+def _verificar_orientacion_tiff(manifiesto, cfg, progress_callback, progress_summarize,
+                                ejecucion_id: int | None = None) -> list:
+    """Al cerrar el apply: las TIFF a las que se planifico giro 90/270 deben quedar
+    verticales (h>w, lo que esperan los modelos). Las de giro 0 NO se verifican: las
+    termicas DJI salen 640x512 (horizontales) legitimamente («Sin giro», vuelos sin
+    consenso, generales/no asignadas). La fuente de verdad es la orientacion real del
+    fichero. Solo filas `hecho` del run actual (`ejecucion_id`; por defecto la ultima
+    ejecucion del manifiesto, no todo lo acumulado de tandas previas).
     Solo se lee la cabecera (dimensiones). Devuelve las rutas NO verticales; deja aviso
     visible en el log y en el resumen. Las TIFF en gs:// o ausentes del disco no se pueden
     verificar: se avisa con su numero, no en silencio."""
     from PIL import Image
-    orientacion = str(getattr(cfg, "orientacion", "") or "").strip().lower()
-    todas = orientacion in ("", "vertical")
+    if ejecucion_id is None:
+        ultima = getattr(manifiesto, "ultima_ejecucion_id", None)
+        ejecucion_id = ultima() if callable(ultima) else None
     mal: list[str] = []
     omitidas = 0
     for fila in manifiesto.todas():
         if (fila["tipo"] != "TERMICA" or fila["estado"] != "hecho"
-                or (not todas and (fila["angulo_giro"] or 0) not in (90, 270))
+                or (_valor_fila(fila, "angulo_giro") or 0) not in (90, 270)
+                or (ejecucion_id is not None
+                    and _valor_fila(fila, "ejecucion_id") != ejecucion_id)
                 or not fila["ruta_salida_tiff"]
                 or not _fila_del_origen(fila, getattr(cfg, "input_folder", None))):
             continue
@@ -1664,24 +1676,26 @@ def _verificar_orientacion_tiff(manifiesto, cfg, progress_callback, progress_sum
             continue
         if alto <= ancho:
             mal.append(f"{ruta} ({ancho}x{alto})")
-    criterio = "NO quedaron verticales" if todas else "con giro 90/270 NO quedaron verticales"
     if mal:
-        progress_callback.emit(f"\nAVISO: {len(mal)} TIFF {criterio}:\n  " + "\n  ".join(mal) + "\n")
-        progress_summarize.emit(
-            f"INCIDENCIA: {len(mal)} TIFF no verticales"
-            + ("" if todas else " (giro 90/270)") + " (ver log).")
-        progress_callback.emit(STATS_TIFF_NO_VERT_PREFIX + json.dumps({"rutas": mal}))
+        progress_callback.emit(
+            f"\nAVISO: {len(mal)} TIFF con giro 90/270 NO quedaron verticales:\n  "
+            + "\n  ".join(mal) + "\n")
+        progress_summarize.emit(f"INCIDENCIA: {len(mal)} TIFF no verticales (giro 90/270) (ver log).")
+        progress_callback.emit(STATS_TIFF_NO_VERT_PREFIX + json.dumps(
+            {"rutas": mal[:MAX_RUTAS_MARCADOR], "total": len(mal)}))
     if omitidas:
         progress_callback.emit(
             f"\nAVISO: {omitidas} TIFF no se pudieron verificar (en gs:// o no presentes en disco local).\n")
     return mal
 
 
-def _verificar_orientacion_tiff_seguro(manifiesto, cfg, progress_callback, progress_summarize) -> list:
+def _verificar_orientacion_tiff_seguro(manifiesto, cfg, progress_callback, progress_summarize,
+                                       ejecucion_id: int | None = None) -> list:
     """Como `_verificar_orientacion_tiff`, pero un fallo de la verificacion se avisa y
     NO rompe la fase termica."""
     try:
-        return _verificar_orientacion_tiff(manifiesto, cfg, progress_callback, progress_summarize)
+        return _verificar_orientacion_tiff(manifiesto, cfg, progress_callback, progress_summarize,
+                                           ejecucion_id)
     except Exception as exc:  # noqa: BLE001 — la verificacion es informativa
         progress_callback.emit(f"\nAVISO: no se pudo verificar orientación: {exc}\n")
         return []

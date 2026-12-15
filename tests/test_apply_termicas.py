@@ -79,7 +79,7 @@ class _PipelineDePrueba:
         tiff_path = os.path.join(output_folder, os.path.splitext(image_name)[0] + ".tiff")
         # Como el conversor Rust: gira en el mismo paso en que escribe.
         giro = kwargs.get("rotate_90") or kwargs.get("rotate_minus_90")
-        PILImage.new("F", (2, 4)).save(tiff_path, format="TIFF")  # vertical: lo horizontal lo marca la verificación del apply
+        PILImage.new("F", (2, 4) if giro else (4, 2)).save(tiff_path, format="TIFF")
         return (ruta_origen, tiff_path)
 
     def copiar_exif(self, src, dst):
@@ -651,22 +651,52 @@ def _manifiesto_verificacion(tmp_path, specs):
     return manifiesto
 
 
-def test_verificacion_vuelo_mixto_giro_0_horizontal_es_incidencia(tmp_path):
+def test_verificacion_solo_giro_90_270_giro_0_horizontal_no_es_incidencia(tmp_path):
     manifiesto = _manifiesto_verificacion(tmp_path, [
-        ("A_T", 0, 4, 8), ("B_T", 0, 8, 4), ("C_T", 90, 8, 4), ("D_T", 90, 4, 8)])
+        ("A_T", 0, 8, 4), ("B_T", 0, 4, 8), ("C_T", 90, 8, 4), ("D_T", 90, 4, 8)])
     cb, resumen = _SignalFalsa(), _SignalFalsa()
     mal = apply._verificar_orientacion_tiff(manifiesto, _cfg(orientacion="Vertical"), cb, resumen)
-    assert len(mal) == 2 and any("B_T.tiff" in m for m in mal) and any("C_T.tiff" in m for m in mal)
+    assert len(mal) == 1 and "C_T.tiff" in mal[0]  # giro 90 que sigue horizontal
     assert any("NO quedaron verticales" in str(m) for m in cb.mensajes)
     assert any("INCIDENCIA" in str(m) for m in resumen.mensajes)
-    # otra orientacion: criterio anterior, solo giro 90/270
-    mal2 = apply._verificar_orientacion_tiff(manifiesto, _cfg(orientacion="Horizontal"), _SignalFalsa(), _SignalFalsa())
-    assert len(mal2) == 1 and "C_T.tiff" in mal2[0]
+    manifiesto.cerrar()
+
+
+def test_verificacion_giro_0_horizontal_sin_incidencia(tmp_path):
+    manifiesto = _manifiesto_verificacion(tmp_path, [("A_T", 0, 8, 4)])
+    cb, resumen = _SignalFalsa(), _SignalFalsa()
+    assert apply._verificar_orientacion_tiff(manifiesto, _cfg(), cb, resumen) == []
+    assert not any("NO quedaron" in str(m) for m in cb.mensajes) and not resumen.mensajes
+    manifiesto.cerrar()
+
+
+def test_verificacion_solo_del_run_actual(tmp_path):
+    manifiesto = _manifiesto_verificacion(tmp_path, [("A_T", 90, 8, 4), ("B_T", 90, 8, 4)])
+    ids = sorted(f["id"] for f in manifiesto.todas())
+    with manifiesto._conexion() as con:
+        con.execute("UPDATE imagenes SET ejecucion_id = 1 WHERE id = ?", (ids[0],))
+        con.execute("UPDATE imagenes SET ejecucion_id = 2 WHERE id = ?", (ids[1],))
+    mal = apply._verificar_orientacion_tiff(manifiesto, _cfg(), _SignalFalsa(), _SignalFalsa(),
+                                            ejecucion_id=2)
+    assert len(mal) == 1
+    manifiesto.cerrar()
+
+
+def test_marcador_tiff_no_verticales_limita_rutas_y_da_total(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setattr(apply, "MAX_RUTAS_MARCADOR", 2)
+    manifiesto = _manifiesto_verificacion(tmp_path, [(f"T{i}", 90, 8, 4) for i in range(5)])
+    cb = _SignalFalsa()
+    mal = apply._verificar_orientacion_tiff(manifiesto, _cfg(), cb, _SignalFalsa())
+    assert len(mal) == 5
+    marc = [m for m in cb.mensajes if str(m).startswith(apply.STATS_TIFF_NO_VERT_PREFIX)]
+    datos = json.loads(marc[0][len(apply.STATS_TIFF_NO_VERT_PREFIX):])
+    assert len(datos["rutas"]) == 2 and datos["total"] == 5
     manifiesto.cerrar()
 
 
 def test_verificacion_avisa_de_tiff_omitidas(tmp_path):
-    manifiesto = _manifiesto_verificacion(tmp_path, [("A_T", 0, 4, 8)])
+    manifiesto = _manifiesto_verificacion(tmp_path, [("A_T", 90, 4, 8)])
     (tmp_path / "salida" / "A_T.tiff").unlink()
     cb = _SignalFalsa()
     apply._verificar_orientacion_tiff(manifiesto, _cfg(), cb, _SignalFalsa())
@@ -702,7 +732,7 @@ def test_verificar_orientacion_emite_marcador_con_las_rutas(tmp_path):
 
     class _M:
         def todas(self):
-            return [{"tipo": "TERMICA", "estado": "hecho", "angulo_giro": 0,
+            return [{"tipo": "TERMICA", "estado": "hecho", "angulo_giro": 90,
                      "ruta_salida_tiff": str(ruta), "ruta_origen": str(ruta)}]
 
     class _Cfg:

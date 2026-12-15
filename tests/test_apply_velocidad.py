@@ -225,7 +225,7 @@ class _PipelineTermicaDePrueba:
             return None
         os.makedirs(output_folder, exist_ok=True)
         tiff_path = os.path.join(output_folder, os.path.splitext(image_name)[0] + ".tiff")
-        PILImage.new("F", (2, 4)).save(tiff_path, format="TIFF")
+        PILImage.new("F", (4, 2)).save(tiff_path, format="TIFF")
         return (ruta_origen, tiff_path)
 
     def _run_exif_batch_local(self, pairs, exiftool_exe, progress_callback=None):

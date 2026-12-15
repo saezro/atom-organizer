@@ -456,6 +456,17 @@ class ResultadoInsercion:
 AJUSTE_CATEGORIA_MIGRADA = "categoria_migrada"
 
 
+def _alter_tolerante(conexion: sqlite3.Connection, sentencia: str) -> None:
+    """ALTER TABLE ADD COLUMN que tolera la carrera entre hilos/procesos: si otro ya
+    añadió la columna entre el `PRAGMA table_info` y este ALTER, SQLite dice
+    «duplicate column name» y eso es exito, no error."""
+    try:
+        conexion.execute(sentencia)
+    except sqlite3.OperationalError as exc:
+        if "duplicate column" not in str(exc).lower():
+            raise
+
+
 class Manifiesto:
     """Acceso al manifiesto. Una instancia por proceso; internamente usa una
     conexión por hilo porque los objetos de sqlite3 no son compartibles entre
@@ -541,7 +552,7 @@ class Manifiesto:
                                   ("motivo_fuera", "TEXT"),
                                   ("giro_aplicado", "INTEGER")):
             if nombre not in existentes:
-                conexion.execute(f"ALTER TABLE imagenes ADD COLUMN {nombre} {definicion}")
+                _alter_tolerante(conexion, f"ALTER TABLE imagenes ADD COLUMN {nombre} {definicion}")
                 if nombre == "categoria":
                     # Las filas previas quedan con el default 'vuelo': la propuesta debe
                     # saber que la columna NO es nativa y derivar la categoría.
@@ -556,7 +567,7 @@ class Manifiesto:
             return
         columnas = {fila["name"] for fila in conexion.execute("PRAGMA table_info(ejecuciones)")}
         if "params_json" not in columnas:
-            conexion.execute("ALTER TABLE ejecuciones ADD COLUMN params_json TEXT")
+            _alter_tolerante(conexion, "ALTER TABLE ejecuciones ADD COLUMN params_json TEXT")
 
     def _recrear_con_clave(self, conexion: sqlite3.Connection) -> None:
         """Manifiesto anterior a la acumulación: `ruta_origen` era UNIQUE y no

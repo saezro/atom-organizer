@@ -681,6 +681,7 @@ function AppInterna() {
                   n_detalle_errores: info.n_detalle_errores,
                   n_detalle_avisos: info.n_detalle_avisos,
                   tiff_no_verticales: info.tiff_no_verticales || [],
+                  tiff_no_verticales_total: info.tiff_no_verticales_total,
                   elapsed: info.elapsed,
                 }
               : { ok: true }

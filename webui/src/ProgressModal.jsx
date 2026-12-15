@@ -359,7 +359,7 @@ export default function ProgressModal({
 
         {finished && finished.ok && finished.tiff_no_verticales && finished.tiff_no_verticales.length > 0 && (
           <details className="pm-tiff-no-verticales">
-            <summary>⚠ {textoTiffNoVerticales(finished.tiff_no_verticales)}</summary>
+            <summary>⚠ {textoTiffNoVerticales(finished.tiff_no_verticales, finished.tiff_no_verticales_total)}</summary>
             <pre className="pm-log">{finished.tiff_no_verticales.join('\n')}</pre>
           </details>
         )}

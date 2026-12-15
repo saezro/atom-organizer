@@ -203,3 +203,36 @@ def test_forzar_giro_llega_desde_params_a_la_config():
     base = {"input_folder_2": "x", "rotate_90": True}
     assert _build_generic(TifRotatingConfig, base).forzar_giro is False
     assert _build_generic(TifRotatingConfig, {**base, "forzar_giro": True}).forzar_giro is True
+
+
+def test_enmascarar_params_recursivo_y_sin_falsos_positivos():
+    import utils
+    r = utils.enmascarar_params({
+        "keyframe": 1, "monkey": 2, "apiKey": "a", "access_token": "b", "pin": "1234",
+        "anidado": {"Password": "p", "lista": [{"cookie": "c", "ok": 1}, "x"], "dsn_url": "d"},
+        "cred": "gs://bucket/x", "url": "https://user:pw@host/p", "n": 3, "blob": b"zz"})
+    assert r["keyframe"] == 1 and r["monkey"] == 2 and r["n"] == 3 and "blob" not in r
+    assert r["apiKey"] == r["access_token"] == r["pin"] == "***"
+    assert r["anidado"]["Password"] == "***" and r["anidado"]["dsn_url"] == "***"
+    assert r["anidado"]["lista"] == [{"cookie": "***", "ok": 1}, "x"]
+    assert r["url"] == "https://***@host/p" and r["cred"] == "gs://bucket/x"
+
+
+def test_es_destino_url():
+    from atom_core.organize import _es_destino_url
+    assert _es_destino_url("gs://b/x") and _es_destino_url("s3://b")
+    assert not _es_destino_url("C:\\datos") and not _es_destino_url("/home/x") and not _es_destino_url("")
+
+
+def test_migrar_columnas_tolera_duplicate_column(tmp_path, monkeypatch):
+    import sqlite3
+    from atom_core import manifiesto as mf
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE t (a INTEGER)")
+    mf._alter_tolerante(con, "ALTER TABLE t ADD COLUMN b INTEGER")
+    mf._alter_tolerante(con, "ALTER TABLE t ADD COLUMN b INTEGER")  # duplicate: no revienta
+    try:
+        mf._alter_tolerante(con, "ALTER TABLE nada ADD COLUMN c INTEGER")
+        assert False
+    except sqlite3.OperationalError:
+        pass

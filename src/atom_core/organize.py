@@ -498,6 +498,14 @@ class _TeeLog:
         self._handles = []
 
 
+_RE_ESQUEMA_URL = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]+://")
+
+
+def _es_destino_url(ruta: str) -> bool:
+    """`gs://…`, `s3://…`, etc.: no es una carpeta local, no se hace `makedirs` con ella."""
+    return bool(_RE_ESQUEMA_URL.match(str(ruta or "").strip()))
+
+
 def run_task(
     task: str,
     params: dict,
@@ -516,6 +524,7 @@ def run_task(
     # un fallo del usuario no había nada que pedirle. Ahora usa user_log_dir(),
     # la misma carpeta que ya usa la ruta Qt (%APPDATA%\ATOM-Organizer\Logs).
     _run_log = None
+    _avisos_log_destino: list = []
     try:
         _ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         from external_tools import user_log_dir
@@ -534,7 +543,11 @@ def run_task(
         try:
             _destino = (params.get("destino") or params.get("output_folder") or "").strip()
             # Simulacion: nada se escribe en el destino (ni siquiera LOGS/).
-            if _destino and not simulacion.activa():
+            if _destino and _es_destino_url(_destino):
+                _avisos_log_destino.append(
+                    f"[aviso] destino {_destino!r} es una URL (no disco local): "
+                    "sin copia local del log en LOGS/")
+            elif _destino and not simulacion.activa():
                 _logs_destino = os.path.join(_destino, NOMBRE_CARPETA_LOGS)
                 os.makedirs(_logs_destino, exist_ok=True)
                 _run_log = _TeeLog([
@@ -553,7 +566,11 @@ def run_task(
             # donde vive su `.organizado/manifiesto.db` (`giro_aplicado`).
             if not _destino_org and task == "tif_rotating":
                 _destino_org = (params.get("input_folder_2") or "").strip()
-            if _destino_org and not simulacion.activa():
+            if _destino_org and _es_destino_url(_destino_org):
+                _avisos_log_destino.append(
+                    f"[aviso] destino {_destino_org!r} es una URL (no disco local): "
+                    "sin copia local del log en .organizado/logs")
+            elif _destino_org and not simulacion.activa():
                 _logs_org = os.path.join(_destino_org, ".organizado", "logs")
                 os.makedirs(_logs_org, exist_ok=True)
                 _f_org = open(os.path.join(_logs_org, _nombre_log), "a", encoding="utf-8")
@@ -578,20 +595,22 @@ def run_task(
             from version import __version__ as _app_version
         except Exception:
             _app_version = "desconocida"
-        _run_log.write(f"[run] version={_app_version} pid={os.getpid()} task={task} ctx={_ctx}\n")
+        _run_log.write(f"[run] version={_app_version} pid={os.getpid()} task={task} ctx={utils.enmascarar_params(_ctx)}\n")
         # Y los AJUSTES con los que se lanzó: los umbrales de rotación (márgenes de
         # yaw y max_error) deciden si se rota o no, y sin verlos en el log es
         # imposible distinguir "el criterio no dispara" de "el usuario dejó los
         # campos a 0". Se excluyen las rutas, que ya van en ctx.
         _settings = {k: v for k, v in params.items()
                      if k not in _ctx and not isinstance(v, (bytes, bytearray))}
-        _run_log.write(f"[params] {_settings}\n")
+        for _av in _avisos_log_destino:
+            _run_log.write(_av + "\n")
+        _run_log.write(f"[params] {utils.enmascarar_params(_settings)}\n")
         # Y el panel AVANZADO tal y como llega del front. Es lo que PISA los defaults
         # del backend (`replace(cfg, **coerced)` más abajo), así que un flag mal puesto
         # aquí cambia el resultado sin dejar rastro en ningún otro sitio. En v3.4.3 el
         # TIFF salía sin girar y no había forma de saber, desde el log, si
         # `convert_to_tiff_rotate_auto` había llegado False o el criterio era ilegible.
-        _run_log.write(f"[advanced] {advanced if advanced else '(ninguno: se usan los defaults del backend)'}\n")
+        _run_log.write(f"[advanced] {utils.enmascarar_params(advanced) if advanced else '(ninguno: se usan los defaults del backend)'}\n")
         _run_log.flush()
     except Exception:
         _run_log = None
@@ -1050,7 +1069,7 @@ def run_task(
               "procesadas": 0, "origen": 0, "csvs": [],
               "detalle_errores": [], "detalle_avisos": [],
               "n_detalle_errores": 0, "n_detalle_avisos": 0,
-              "tiff_no_verticales": [],
+              "tiff_no_verticales": [], "tiff_no_verticales_total": 0,
               # Duración de CADA fase cerrada, en orden de ejecución
               # (`payload_done["fases"]`): a diferencia de `last` (solo la
               # última), el modal necesita el listado completo para destacar
@@ -1149,8 +1168,10 @@ def run_task(
             if not text.startswith(STATS_TIFF_NO_VERT_PREFIX):
                 return False
             try:
-                rutas = json.loads(text[len(STATS_TIFF_NO_VERT_PREFIX):])["rutas"]
+                datos = json.loads(text[len(STATS_TIFF_NO_VERT_PREFIX):])
+                rutas = datos["rutas"]
                 _t["tiff_no_verticales"].extend(str(r) for r in rutas)
+                _t["tiff_no_verticales_total"] += int(datos.get("total") or len(rutas))
             except (ValueError, TypeError, KeyError):
                 emit("log", "ERROR: marcador de TIFF no verticales ilegible: " + text[:200])
             return True
@@ -1426,6 +1447,7 @@ def run_task(
             "n_detalle_errores": _t["n_detalle_errores"],
             "n_detalle_avisos": _t["n_detalle_avisos"],
             "tiff_no_verticales": list(_t["tiff_no_verticales"]),
+            "tiff_no_verticales_total": _t["tiff_no_verticales_total"],
             "elapsed": elapsed,
             "last": last,
             # Duración de CADA fase, en orden de ejecución -- el modal

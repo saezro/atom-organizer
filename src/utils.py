@@ -3,6 +3,7 @@ import logging
 import math
 import multiprocessing
 import os
+import re
 import queue
 import shutil
 import subprocess
@@ -1706,11 +1707,40 @@ def resolve_tif_rotation_intent(advanced):
                     "automático del backend.")
 
 
-_CLAVES_SECRETAS_PARAMS = ("token", "secret", "password", "passwd", "credencial", "api_key", "apikey")
+# Segmentos de nombre (separados por `_`, `-`, `.` o cambio camelCase) que delatan un
+# secreto. Coincidencia por segmento COMPLETO: `keyframe`/`monkey` no se enmascaran.
+_SEGMENTOS_SECRETOS_PARAMS = frozenset({
+    "token", "password", "passwd", "pwd", "secret", "key", "apikey", "pin", "auth",
+    "bearer", "cookie", "dsn", "credential", "credentials", "credencial", "credenciales",
+    "authorization"})
+_PARES_SECRETOS_PARAMS = (("api", "key"), ("access", "key"), ("private", "key"), ("client", "secret"))
+_RE_CORTE_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_RE_CREDENCIAL_URL = re.compile(r"(?P<esq>[A-Za-z][A-Za-z0-9+.\-]*://)(?P<cred>[^/\s@]+)@")
+
+
+def _clave_es_secreta(clave) -> bool:
+    texto = _RE_CORTE_CAMEL.sub("_", str(clave))
+    segs = [x for x in re.split(r"[_\-.\s]+", texto.lower()) if x]
+    if any(x in _SEGMENTOS_SECRETOS_PARAMS for x in segs):
+        return True
+    return any(segs[i:i + 2] == list(par) for par in _PARES_SECRETOS_PARAMS
+               for i in range(len(segs) - 1))
+
+
+def _enmascarar_valor(v):
+    if isinstance(v, dict):
+        return {str(k): ("***" if _clave_es_secreta(k) else _enmascarar_valor(x))
+                for k, x in v.items() if not isinstance(x, (bytes, bytearray))}
+    if isinstance(v, (list, tuple, set, frozenset)):
+        return [_enmascarar_valor(x) for x in v if not isinstance(x, (bytes, bytearray))]
+    if isinstance(v, str):
+        return _RE_CREDENCIAL_URL.sub(r"\g<esq>***@", v)
+    return v
 
 
 def enmascarar_params(d) -> dict:
-    """Copia de `d` apta para telemetria/manifiesto: claves con aspecto de secreto ->
-    "***" y sin valores binarios. Unica implementacion (app_webview y organize)."""
-    return {str(k): ("***" if any(x in str(k).lower() for x in _CLAVES_SECRETAS_PARAMS) else v)
-            for k, v in (d or {}).items() if not isinstance(v, (bytes, bytearray))}
+    """Copia de `d` apta para telemetria/manifiesto/logs: claves con aspecto de secreto ->
+    "***" (a cualquier profundidad, dicts y listas anidados), credenciales de URL
+    (`user:pass@host`) -> `***@host` y sin valores binarios. Unica implementacion
+    (app_webview y organize)."""
+    return _enmascarar_valor(d or {})

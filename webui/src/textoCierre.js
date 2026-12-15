@@ -23,8 +23,11 @@ export function textoTerminadoConProblemas(finished) {
 }
 
 // Incidencia `tiff_no_verticales` del apply: TIFF que no quedaron en vertical.
-export function textoTiffNoVerticales(rutas) {
-  const n = Array.isArray(rutas) ? rutas.length : 0
-  if (!n) return ''
-  return `${n} TIFF no quedaron en vertical`
+// `total` (opcional): nº real cuando la lista viene truncada.
+export function textoTiffNoVerticales(rutas, total) {
+  const mostradas = Array.isArray(rutas) ? rutas.length : 0
+  if (!mostradas) return ''
+  const n = Math.max(Number(total) || 0, mostradas)
+  const cola = n > mostradas ? ` (mostrando ${mostradas})` : ''
+  return `${n} TIFF no quedaron en vertical${cola}`
 }
