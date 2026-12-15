@@ -538,7 +538,7 @@ class _TelemetriaOrgDiferida:
 
     _ESPERA_ALTA_S = 6.0
 
-    def __init__(self, api: "Api", task: str, params: dict) -> None:
+    def __init__(self, api: "Api", task: str, params: dict, advanced: dict | None = None) -> None:
         self._api = api
         self._lock = threading.Lock()
         self._tele: dict | None = None
@@ -548,13 +548,16 @@ class _TelemetriaOrgDiferida:
         self._ultimos: dict[str, object] = {}
         self._terminales: list[tuple[str, object]] = []
         self._hilo = threading.Thread(
-            target=self._alta, args=(task, params), name="telemetria-org-alta", daemon=True)
+            target=self._alta, args=(task, params, advanced), name="telemetria-org-alta", daemon=True)
         self._hilo.start()
 
-    def _alta(self, task: str, params: dict) -> None:
+    def _alta(self, task: str, params: dict, advanced: dict | None = None) -> None:
         tele = None
         try:
-            tele = self._api._telemetria_org_iniciar(task, params)
+            if advanced is None:
+                tele = self._api._telemetria_org_iniciar(task, params)
+            else:
+                tele = self._api._telemetria_org_iniciar(task, params, advanced)
         except Exception as exc:  # noqa: BLE001 - fail-open
             logger.warning("telemetria organizacion (alta) falló: %s", exc)
         # Los pendientes se reenvían FUERA del lock (cada uno es un POST: con el
@@ -588,7 +591,7 @@ class _TelemetriaOrgDiferida:
             if not self._listo:
                 if kind in ("phase", "stats"):
                     self._ultimos[kind] = payload
-                elif kind in ("done", "error"):
+                elif kind in ("done", "error", "giros"):
                     self._terminales.append((kind, payload))
                 return
             tele = self._tele
@@ -5265,7 +5268,7 @@ class Api:
         # Telemetría hacia `/organizer` (etapa="organizacion"). Fail-open total.
         # El alta (POST síncrono, hasta 5 s con la Suite lenta) va en segundo plano:
         # no retrasa el arranque del run.
-        tele = _TelemetriaOrgDiferida(self, task, params)
+        tele = _TelemetriaOrgDiferida(self, task, params, advanced)
         revision_armada = False
 
         try:
@@ -5330,7 +5333,23 @@ class Api:
         return resultado
 
     # ---- telemetría de la organización LOCAL hacia /organizer ---------------
-    def _telemetria_org_iniciar(self, task: str, params: dict) -> dict | None:
+    @staticmethod
+    def _params_para_telemetria(params: dict, advanced: dict | None) -> dict:
+        """`params` y `advanced` del run para `organizer_runs.params`. Sin rutas de
+        credenciales ni secretos y, si no caben en el tope de la Suite (64 KB),
+        solo las claves: un 400 por tamano tumbaria el alta del run entero."""
+        import utils  # perezoso: utils es pesado y app_webview no lo carga al importar
+        cuerpo = {"params": utils.enmascarar_params(params), "advanced": utils.enmascarar_params(advanced)}
+        try:
+            if len(json.dumps(cuerpo, default=str).encode("utf-8")) > 60_000:
+                return {"truncado": True, "params_claves": sorted(cuerpo["params"]),
+                        "advanced": {k: v for k, v in cuerpo["advanced"].items()
+                                     if isinstance(v, (bool, int, float)) or v is None}}
+        except Exception:  # noqa: BLE001
+            return {"truncado": True, "error": "no serializable"}
+        return json.loads(json.dumps(cuerpo, default=str))
+
+    def _telemetria_org_iniciar(self, task: str, params: dict, advanced: dict | None = None) -> dict | None:
         """Da de alta el run `etapa="organizacion"` en la Suite. `None` si no
         aplica (otro task, sin login, Suite caída): entonces todo es no-op.
         Fail-open: nunca lanza ni frena la organización."""
@@ -5359,6 +5378,9 @@ class Api:
                         inspeccion_id = ids[cand]
                         break
             extra = {} if inspeccion_id is None else {"inspeccion_id": inspeccion_id}
+            # Parametros del run (giro_tiff, rotate_auto...): sin ellos no se puede
+            # diagnosticar un run de escritorio a posteriori.
+            extra["params"] = self._params_para_telemetria(params, advanced)
             reporter.iniciar(inspeccion=nombre, etapa="organizacion", **extra)
             if not reporter.activo:
                 motivo = getattr(reporter, "ultimo_error", None)
@@ -5370,7 +5392,7 @@ class Api:
                 self._log_subida("organizacion: alta del run rechazada (%s)",
                                  motivo or "sin respuesta")
                 return None
-            return {"reporter": reporter, "ok": None, "error": None}
+            return {"reporter": reporter, "ok": None, "error": None, "giros": [], "avisado": False}
         except Exception as exc:  # noqa: BLE001 - fail-open
             logger.warning("telemetria organizacion (inicio) falló: %s", exc)
             return None
@@ -5407,8 +5429,25 @@ class Api:
                     tele["ok"], tele["error"] = True, None
             elif kind == "error":
                 tele["ok"], tele["error"] = False, str(payload)
+            elif kind == "giros" and isinstance(payload, dict):
+                # Se mandan al cerrar (`_telemetria_org_fin`), como el CLI.
+                tele.setdefault("giros", []).extend(payload.get("giros") or [])
+            # Espejo del log a la Suite (como organize_cli): sin esto el log del run
+            # de escritorio solo existia en disco. Despues del resto y aislado.
+            if kind in ("log", "error", "plant"):
+                reporter.log(f"[{kind}] {payload}", nivel="error" if kind == "error" else "info")
         except Exception as exc:  # noqa: BLE001 - fail-open
-            logger.debug("telemetria organizacion (evento %s) falló: %s", kind, exc)
+            self._telemetria_org_avisar(tele, f"evento {kind}", exc)
+
+    @staticmethod
+    def _telemetria_org_avisar(tele: dict, que: str, exc: Exception) -> None:
+        """Aviso VISIBLE (logger.warning, una vez por run) de un fallo de telemetria."""
+        if not tele.get("avisado"):
+            tele["avisado"] = True
+            logger.warning("telemetria organizacion (%s) falló: %s; el run sigue sin "
+                           "(parte de) la telemetria en /organizer", que, exc)
+        else:
+            logger.debug("telemetria organizacion (%s) falló: %s", que, exc)
 
     def _telemetria_org_fin(self, tele: dict | None) -> None:
         """Cierra el run SIEMPRE (ok, error, excepción o cancelación)."""
@@ -5419,9 +5458,15 @@ class Api:
             error = tele["error"]
             if ok is None:  # murió sin `done` ni `error`
                 ok, error = False, "La organización terminó sin resultado"
+            giros = tele.get("giros") or []
+            if giros:
+                try:
+                    tele["reporter"].giros(giros)
+                except Exception as exc:  # noqa: BLE001 - fail-open
+                    self._telemetria_org_avisar(tele, "giros", exc)
             tele["reporter"].fin(ok=bool(ok), error=error)
         except Exception as exc:  # noqa: BLE001 - fail-open
-            logger.debug("telemetria organizacion (fin) falló: %s", exc)
+            logger.warning("telemetria organizacion (fin) falló: %s", exc)
 
     def _mover_estadillo_espera_si_toca(self, params: dict) -> dict:
         """Si hay un estadillo recibido por LAN (modo espera, ver
@@ -5661,6 +5706,47 @@ class Api:
             return {"ok": True, "conectado": _disco_externo() is not None}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+
+    # ---- prevuelo de «Girar TIFF» (avisa de TIFF ya verticales) ------------
+    def tiff_prevuelo_giro(self, carpeta: str, giro) -> dict:
+        """Cuenta las TIFF horizontales/verticales de `carpeta` (recursivo, mismo
+        orden que `GenStructFolder.iterate_folder_for_rotating_tiff`) leyendo
+        SOLO la cabecera. Solo aplica a 90/-90/270; con 180 devuelve
+        `aplica: False` sin tocar disco. `ilegibles` = TIFF cuya cabecera no se
+        pudo leer (el giro real las reportará como error)."""
+        try:
+            giro = int(giro)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": f"Giro no válido: {giro!r}"}
+        if giro not in (90, -90, 270):
+            return {"ok": True, "aplica": False, "total": 0, "horizontales": 0,
+                    "verticales": 0, "ilegibles": 0}
+        if not carpeta or not os.path.isdir(carpeta):
+            return {"ok": False, "error": f"La carpeta no existe: {carpeta}"}
+        from natsort import natsorted
+        from PIL import Image
+        cuenta = {"horizontales": 0, "verticales": 0, "ilegibles": 0}
+
+        def recorrer(ruta):
+            for nombre in natsorted(os.listdir(ruta)):
+                if not nombre.endswith(("tif", "tiff", "TIF", "TIFF")):
+                    continue
+                try:
+                    with Image.open(os.path.join(ruta, nombre)) as im:
+                        ancho, alto = im.size  # solo cabecera, sin decodificar
+                except Exception:  # noqa: BLE001 — se cuenta y se reporta
+                    cuenta["ilegibles"] += 1
+                    continue
+                cuenta["verticales" if alto > ancho else "horizontales"] += 1
+            for sub in next(os.walk(ruta))[1]:
+                recorrer(os.path.join(ruta, sub))
+
+        try:
+            recorrer(carpeta)
+        except OSError as exc:
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        total = cuenta["horizontales"] + cuenta["verticales"] + cuenta["ilegibles"]
+        return {"ok": True, "aplica": True, "total": total, **cuenta}
 
     # ---- historial de procesos (logs de corrida de organize.run_task) -----
     def logs_listar(self) -> dict:

@@ -542,6 +542,25 @@ def run_task(
                 ])
         except Exception:
             pass
+        # Copia en `<destino>/.organizado/logs/`: viaja con el manifiesto, asi el
+        # diagnostico de un run (p. ej. un TIFF girado dos veces) no depende de
+        # que alguien conserve %APPDATA% ni la carpeta LOGS. BEST-EFFORT, como
+        # la de arriba, pero un fallo NO se calla: queda en el log del perfil.
+        try:
+            _destino_org = (params.get("destino") or params.get("output_folder") or "").strip()
+            if _destino_org and not simulacion.activa():
+                _logs_org = os.path.join(_destino_org, ".organizado", "logs")
+                os.makedirs(_logs_org, exist_ok=True)
+                _f_org = open(os.path.join(_logs_org, _nombre_log), "a", encoding="utf-8")
+                if isinstance(_run_log, _TeeLog):
+                    _run_log = _TeeLog(list(_run_log._handles) + [_f_org])
+                else:
+                    _run_log = _TeeLog([_run_log, _f_org])
+        except Exception as _exc_org:
+            try:
+                _run_log.write(f"[aviso] no se pudo escribir el log en .organizado/logs: {_exc_org}\n")
+            except Exception:
+                pass
         # Cabecera de contexto: qué task, con qué directorios y qué PID. Permite
         # detectar de un vistazo cruces de directorio (origen X -> salida Y) y
         # colisiones entre procesos que operan sobre los MISMOS ficheros.
@@ -688,6 +707,17 @@ def run_task(
                 if k in hints
             }
             cfg = replace(cfg, **coerced)
+
+        # Parametros del run al manifiesto (`ejecuciones.params_json`): sin ellos no se
+        # puede reconstruir con que ajustes (giro_tiff, rotate_auto...) se lanzo un run.
+        if config_cls is None and hasattr(cfg, "params_run_json"):
+            try:
+                cfg = replace(cfg, params_run_json=json.dumps(
+                    {"params": utils.enmascarar_params(params),
+                     "advanced": utils.enmascarar_params(advanced)},
+                    ensure_ascii=False, default=str, indent=2))
+            except Exception as _exc_pj:
+                emit("log", f"AVISO: no se pudieron serializar los parametros del run para el manifiesto: {_exc_pj}")
 
         # Y si el «Sin giro» ES la elección del usuario, que no sea silencioso: el
         # TIFF sale 640x512 y sin copias _ROT, que es exactamente el síntoma que se

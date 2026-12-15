@@ -653,6 +653,8 @@ export const api = {
   // {ok, texto, truncado, bytes} | {ok:false, error} — `nombre` DEBE ser el
   // basename tal cual lo devolvió logsListar (el backend rechaza rutas).
   // logsCarpeta devuelve {ok, ruta} | {ok:false, error}.
+  // Prevuelo de «Girar TIFF»: {ok, aplica, total, horizontales, verticales, ilegibles} | {ok:false, error}.
+  tiffPrevueloGiro: (carpeta, giro) => call('tiff_prevuelo_giro', carpeta, giro),
   logsListar: () => call('logs_listar'),
   logsLeer: (nombre) => call('logs_leer', nombre),
   logsCarpeta: () => call('logs_carpeta'),

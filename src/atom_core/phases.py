@@ -1374,7 +1374,14 @@ class PipelinePhasesMixin:
                     progress_callback.emit(
                         f"\n{reabiertas} imagen(es) quedaron a medias en un run anterior; "
                         "se reintentan en esta corrida.\n")
-                ejecucion_id = manifiesto.abrir_ejecucion(cfg.input_folder, __version__)
+                _params_run = None
+                _pj = getattr(cfg, "params_run_json", "")
+                if isinstance(_pj, str) and _pj:
+                    try:
+                        _params_run = json.loads(_pj)
+                    except ValueError:
+                        _params_run = None
+                ejecucion_id = manifiesto.abrir_ejecucion(cfg.input_folder, __version__, _params_run)
             else:
                 # Cierre suelto: la ejecución es la que abrió el índice.
                 ejecucion_id = manifiesto.ultima_ejecucion_id()
@@ -2324,7 +2331,12 @@ class PipelinePhasesMixin:
         elif cfg.rotate_180:
            rotate_angle = 180
 
-        self.gen_struct_folder_obj.iterate_folder_for_rotating_tiff(cfg.input_folder_2, rotate_angle, progress_callback, progress_bar, progress_summarize)
+        forzar_giro = bool(getattr(cfg, "forzar_giro", False))
+        if forzar_giro:
+            self.organizer_logger_obj.logger.warning("GIRO FORZADO: se ignoran las guardas de orientación")
+            if progress_callback is not None:
+                progress_callback.emit("\n*** GIRO FORZADO: se ignoran las guardas de orientación ***\n")
+        self.gen_struct_folder_obj.iterate_folder_for_rotating_tiff(cfg.input_folder_2, rotate_angle, progress_callback, progress_bar, progress_summarize, forzar_giro)
         
         summarize_dict = self.gen_struct_folder_obj.get_summarize()
         self.show_summarize(summarize_dict, progress_summarize)

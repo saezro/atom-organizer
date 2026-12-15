@@ -24,6 +24,7 @@ tests sujetan:
 import datetime as dt
 import filecmp
 import os
+import shutil
 import tempfile
 import types
 
@@ -574,4 +575,111 @@ def test_rust_no_disponible_aborta_la_fase_sin_marcar_fallidas(tmp_path, make_dj
     assert "fallido" not in estados and "hecho" not in estados
     if controlador is None:
         assert len(doble.llamadas_convert) == 1  # se corta en la primera fila
+    manifiesto.cerrar()
+
+
+class _DobloConGiro(_PipelineDePrueba):
+    """Como el conversor real: devuelve un par que ademas lleva `giro_aplicado`."""
+
+    def __init__(self, giro, horizontal=False):
+        super().__init__()
+        self._giro = giro
+        self._horizontal = horizontal
+
+    def convert_dji_image_to_tif(self, input_folder, output_folder, image_name, *a, **k):
+        par = super().convert_dji_image_to_tif(input_folder, output_folder, image_name, *a, **k)
+        if par is not None and self._horizontal:
+            PILImage.new("F", (4, 2)).save(par[1], format="TIFF")
+        from pipeline import _ResultadoConversion
+        return None if par is None else _ResultadoConversion(par, giro_aplicado=self._giro)
+
+
+@pytest.fixture
+def _sin_rust_en_copia(monkeypatch):
+    """`lectura_segura.copiar_completo` exige atom_rs; aqui se sustituye por una copia plana."""
+    monkeypatch.setattr(apply.lectura_segura, "copiar_completo",
+                        lambda o, d, bytes_origen=None: shutil.copyfile(o, d))
+
+
+def test_giro_aplicado_se_registra_con_la_ruta_final(tmp_path, make_dji_jpeg, _sin_rust_en_copia):
+    origen = tmp_path / "origen" / "DJI_0001_T.JPG"
+    origen.parent.mkdir(parents=True)
+    make_dji_jpeg(str(origen))
+    salida_tiff = tmp_path / "salida" / "DJI_0001_T.tiff"
+    manifiesto = _manifiesto_con(
+        tmp_path, [_fila_termica(origen, tmp_path / "salida" / "DJI_0001_T.JPG", salida_tiff, angulo_giro=90)])
+    cb = _SignalFalsa()
+    resultado = apply.aplicar_termicas(manifiesto, _cfg(), _DobloConGiro(90), cb, _SignalFalsa(), _SignalFalsa())
+    assert resultado == {"hecho": 1, "fallido": 0}
+    assert manifiesto.giro_aplicado_de_tiff(str(salida_tiff)) == (True, 90)
+    assert not any("no registrado" in str(m) for m in cb.mensajes)
+    manifiesto.cerrar()
+
+
+def test_cierre_avisa_si_tiff_con_giro_90_queda_horizontal(tmp_path, make_dji_jpeg, _sin_rust_en_copia):
+    origen = tmp_path / "origen" / "DJI_0001_T.JPG"
+    origen.parent.mkdir(parents=True)
+    make_dji_jpeg(str(origen))
+    salida_tiff = tmp_path / "salida" / "DJI_0001_T.tiff"
+    manifiesto = _manifiesto_con(
+        tmp_path, [_fila_termica(origen, tmp_path / "salida" / "DJI_0001_T.JPG", salida_tiff, angulo_giro=90)])
+    cb, resumen = _SignalFalsa(), _SignalFalsa()
+    resultado = apply.aplicar_termicas(
+        manifiesto, _cfg(), _DobloConGiro(0, horizontal=True), cb, _SignalFalsa(), resumen)
+    assert resultado["tiff_no_verticales"] and "DJI_0001_T.tiff" in resultado["tiff_no_verticales"][0]
+    assert any("NO quedaron verticales" in str(m) and "DJI_0001_T.tiff" in str(m) for m in cb.mensajes)
+    assert any("INCIDENCIA" in str(m) for m in resumen.mensajes)
+    manifiesto.cerrar()
+
+
+def _tiff_falso(ruta, ancho, alto):
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    PILImage.new("F", (ancho, alto)).save(ruta, format="TIFF")
+
+
+def _manifiesto_verificacion(tmp_path, specs):
+    """specs: [(nombre, angulo_giro, ancho, alto)] -> manifiesto con filas 'hecho' y sus TIFF."""
+    filas = []
+    for nombre, giro, ancho, alto in specs:
+        tiff = tmp_path / "salida" / f"{nombre}.tiff"
+        _tiff_falso(tiff, ancho, alto)
+        filas.append(_fila_termica(tmp_path / "origen" / f"{nombre}.JPG",
+                                   tmp_path / "salida" / f"{nombre}.JPG", tiff, angulo_giro=giro))
+    manifiesto = _manifiesto_con(tmp_path, filas)
+    for f in manifiesto.todas():
+        manifiesto.marcar_hecha(f["id"], "ok")
+    return manifiesto
+
+
+def test_verificacion_vuelo_mixto_giro_0_horizontal_es_incidencia(tmp_path):
+    manifiesto = _manifiesto_verificacion(tmp_path, [
+        ("A_T", 0, 4, 8), ("B_T", 0, 8, 4), ("C_T", 90, 8, 4), ("D_T", 90, 4, 8)])
+    cb, resumen = _SignalFalsa(), _SignalFalsa()
+    mal = apply._verificar_orientacion_tiff(manifiesto, _cfg(orientacion="Vertical"), cb, resumen)
+    assert len(mal) == 2 and any("B_T.tiff" in m for m in mal) and any("C_T.tiff" in m for m in mal)
+    assert any("NO quedaron verticales" in str(m) for m in cb.mensajes)
+    assert any("INCIDENCIA" in str(m) for m in resumen.mensajes)
+    # otra orientacion: criterio anterior, solo giro 90/270
+    mal2 = apply._verificar_orientacion_tiff(manifiesto, _cfg(orientacion="Horizontal"), _SignalFalsa(), _SignalFalsa())
+    assert len(mal2) == 1 and "C_T.tiff" in mal2[0]
+    manifiesto.cerrar()
+
+
+def test_verificacion_avisa_de_tiff_omitidas(tmp_path):
+    manifiesto = _manifiesto_verificacion(tmp_path, [("A_T", 0, 4, 8)])
+    (tmp_path / "salida" / "A_T.tiff").unlink()
+    cb = _SignalFalsa()
+    apply._verificar_orientacion_tiff(manifiesto, _cfg(), cb, _SignalFalsa())
+    assert any("1 TIFF no se pudieron verificar" in str(m) for m in cb.mensajes)
+    manifiesto.cerrar()
+
+
+def test_verificacion_que_falla_no_rompe_la_fase(tmp_path, monkeypatch):
+    manifiesto = _manifiesto_con(tmp_path, [])
+    def _boom(*a, **k):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(apply, "_verificar_orientacion_tiff", _boom)
+    cb = _SignalFalsa()
+    assert apply._verificar_orientacion_tiff_seguro(manifiesto, _cfg(), cb, _SignalFalsa()) == []
+    assert any("no se pudo verificar orientación: boom" in str(m) for m in cb.mensajes)
     manifiesto.cerrar()

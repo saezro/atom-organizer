@@ -64,8 +64,11 @@ def test_ok_inicio_progreso_fin(monkeypatch):
     api = _api(monkeypatch, rep, fn)
     api._run_task_worker("split_images", PARAMS, None)
     import time; time.sleep(0.1)  # hilo de la fase
-    assert rep.llamadas[0] == ("iniciar", {"inspeccion": "PLANTA_B", "etapa": "organizacion",
-                                             "inspeccion_id": 7})
+    nombre, kw = rep.llamadas[0]
+    params_run = kw.pop("params")  # params/advanced del run (ver test_telemetria_org_params_giros)
+    assert params_run["params"] == PARAMS
+    assert (nombre, kw) == ("iniciar", {"inspeccion": "PLANTA_B", "etapa": "organizacion",
+                                        "inspeccion_id": 7})
     assert ("fase", {"index": 1, "total": 3, "nombre": "Separar"}) in rep.llamadas
     assert ("progreso", {"files_done": 10, "files_total": 10, "final": True}) in rep.llamadas
     assert rep.llamadas[-1] == ("fin", {"ok": True, "error": None}) or \

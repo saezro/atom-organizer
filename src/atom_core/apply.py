@@ -1528,7 +1528,7 @@ def _mover_atomico_a_destino(origen_local: str, destino: str) -> None:
 def _convertir_una_termica(fila: dict, cfg, pipeline_obj, exiftool_exe: str, dji_utility: str,
                            progress_callback, progress_bar, carpeta_staging: str,
                            copiar_exif=None, staging_previo: "str | None" = None,
-                           diferido: "dict | None" = None) -> None:
+                           diferido: "dict | None" = None) -> "int | None":
     """Convierte la térmica de `fila` a TIFF vía
     `pipeline_obj.convert_dji_image_to_tif` (una instancia de
     `pipeline.SplitImages`), la publica ya girada en su ruta final y publica
@@ -1545,6 +1545,9 @@ def _convertir_una_termica(fila: dict, cfg, pipeline_obj, exiftool_exe: str, dji
     fase Rust `termica` activa el ángulo de la fila SÍ va al conversor (como
     `rotate_90`/`rotate_minus_90`) y el TIFF ya sale girado; el criterio
     automático sigue sin usarse.
+
+    Devuelve los grados que aplicó el conversor Rust (`giro_aplicado`) o None si no
+    constan; quien PUBLICA/cierra la fila los anota con `_registrar_giro_aplicado`.
 
     No toca el manifiesto: solo escribe en disco o lanza si algo falla, para
     que la llamadora decida cómo marcar la fila.
@@ -1595,6 +1598,7 @@ def _convertir_una_termica(fila: dict, cfg, pipeline_obj, exiftool_exe: str, dji
                 "El conversor DJI no generó el TIFF de {0} (ver log de la corrida)."
                 .format(fila["ruta_origen"]))
         _origen_pair, tiff_staging = resultado
+        giro_conversor = getattr(resultado, "giro_aplicado", None)
 
         ruta_tiff_destino = fila["ruta_salida_tiff"]
         if ruta_tiff_destino:
@@ -1618,9 +1622,80 @@ def _convertir_una_termica(fila: dict, cfg, pipeline_obj, exiftool_exe: str, dji
             diferido.setdefault("copias", []).append(
                 (fila["ruta_origen"], fila["ruta_salida_original"], rjpeg_local))
         terminado_bien = True
+        return giro_conversor
     finally:
         if diferido is None or not terminado_bien:
             shutil.rmtree(staging_salida, ignore_errors=True)
+
+
+def _verificar_orientacion_tiff(manifiesto, cfg, progress_callback, progress_summarize) -> list:
+    """Al cerrar el apply: las TIFF deben quedar verticales (h>w, lo que esperan los
+    modelos). El manifiesto puede traer `angulo_giro`=0 (indice.py, sin_colocar.py; caso
+    PICON II PB1_V1), asi que la fuente de verdad es la orientacion real del fichero.
+    - `cfg.orientacion` vacia o 'Vertical' (modo por defecto): se verifican TODAS las TIFF
+      hechas en el run, sea cual sea su `angulo_giro`.
+    - Otra orientacion: solo las filas con `angulo_giro` 90/270 (criterio anterior).
+    Solo se lee la cabecera (dimensiones). Devuelve las rutas NO verticales; deja aviso
+    visible en el log y en el resumen. Las TIFF en gs:// o ausentes del disco no se pueden
+    verificar: se avisa con su numero, no en silencio."""
+    from PIL import Image
+    orientacion = str(getattr(cfg, "orientacion", "") or "").strip().lower()
+    todas = orientacion in ("", "vertical")
+    mal: list[str] = []
+    omitidas = 0
+    for fila in manifiesto.todas():
+        if (fila["tipo"] != "TERMICA" or fila["estado"] != "hecho"
+                or (not todas and (fila["angulo_giro"] or 0) not in (90, 270))
+                or not fila["ruta_salida_tiff"]
+                or not _fila_del_origen(fila, getattr(cfg, "input_folder", None))):
+            continue
+        ruta = fila["ruta_salida_tiff"]
+        if almacen_mod.es_uri_gcs(str(ruta)) or not os.path.isfile(ruta):
+            omitidas += 1
+            continue
+        try:
+            with Image.open(ruta) as im:  # lazy: solo cabecera
+                ancho, alto = im.size
+        except Exception as exc:  # noqa: BLE001 — ilegible tambien es incidencia
+            mal.append(f"{ruta} (no se pudo leer: {exc})")
+            continue
+        if alto <= ancho:
+            mal.append(f"{ruta} ({ancho}x{alto})")
+    criterio = "NO quedaron verticales" if todas else "con giro 90/270 NO quedaron verticales"
+    if mal:
+        progress_callback.emit(f"\nAVISO: {len(mal)} TIFF {criterio}:\n  " + "\n  ".join(mal) + "\n")
+        progress_summarize.emit(
+            f"INCIDENCIA: {len(mal)} TIFF no verticales"
+            + ("" if todas else " (giro 90/270)") + " (ver log).")
+    if omitidas:
+        progress_callback.emit(
+            f"\nAVISO: {omitidas} TIFF no se pudieron verificar (en gs:// o no presentes en disco local).\n")
+    return mal
+
+
+def _verificar_orientacion_tiff_seguro(manifiesto, cfg, progress_callback, progress_summarize) -> list:
+    """Como `_verificar_orientacion_tiff`, pero un fallo de la verificacion se avisa y
+    NO rompe la fase termica."""
+    try:
+        return _verificar_orientacion_tiff(manifiesto, cfg, progress_callback, progress_summarize)
+    except Exception as exc:  # noqa: BLE001 — la verificacion es informativa
+        progress_callback.emit(f"\nAVISO: no se pudo verificar orientación: {exc}\n")
+        return []
+
+
+def _registrar_giro_aplicado(manifiesto, fila: dict, giro, progress_callback) -> None:
+    """Anota `giro_aplicado` del TIFF YA PUBLICADO (ruta final de la fila, tal cual está
+    en el manifiesto). Sin TIFF en la fila o sin ángulo conocido no hay nada que anotar.
+    Un fallo real se avisa, sin cortar la fila."""
+    ruta = fila.get("ruta_salida_tiff")
+    if not ruta or giro is None:
+        return
+    try:
+        if manifiesto.registrar_giro_aplicado(ruta, int(giro)) <= 0:
+            progress_callback.emit(
+                f"\nAVISO: giro_aplicado={giro} de {ruta} no registrado: el manifiesto no conoce ese TIFF.\n")
+    except Exception as exc:  # noqa: BLE001 — telemetría del giro: se ve, no tumba la fila
+        progress_callback.emit(f"\nAVISO: no se pudo anotar el giro de {ruta} en el manifiesto: {exc}\n")
 
 
 def _procesos_exif() -> int:
@@ -1864,9 +1939,11 @@ def _aplicar_termicas_impl(manifiesto, cfg, pipeline, progress_callback, progres
                 return  # cancelada antes de empezar: queda 'pendiente'
             contador_rotacion.registrar(fila["angulo_giro"] or 0)
             try:
-                _convertir_una_termica(fila, cfg, pipeline, exiftool_exe, dji_utility,
-                                       progress_callback, progress_bar, staging_raiz,
-                                       copiar_exif=pool_exif.copiar)
+                giro_conv = _convertir_una_termica(
+                    fila, cfg, pipeline, exiftool_exe, dji_utility,
+                    progress_callback, progress_bar, staging_raiz,
+                    copiar_exif=pool_exif.copiar)
+                _registrar_giro_aplicado(manifiesto, fila, giro_conv, progress_callback)
                 piezas = [
                     f"{fila['ruta_salida_original']}:{_tamano_ruta(fila['ruta_salida_original'])}",
                 ]
@@ -1980,6 +2057,9 @@ def _aplicar_termicas_impl(manifiesto, cfg, pipeline, progress_callback, progres
                    f"Ejemplo: {sin_procesar[0]['ruta_origen']}")
             progress_callback.emit("ERROR: " + msg + "\n")
             raise RuntimeError(msg)
+        _mal = _verificar_orientacion_tiff_seguro(manifiesto, cfg, progress_callback, progress_summarize)
+        if _mal:  # solo con incidencia: el resultado limpio sigue siendo {hecho, fallido}
+            resultado["tiff_no_verticales"] = _mal
     finally:
         # Fin de la fase térmica: cierra los workers persistentes del SDK DJI si se
         # usaron (no-op en Windows/x86 o con ATOM_DJI_PERSISTENT=0).

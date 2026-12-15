@@ -1168,6 +1168,9 @@ class SplitImagesConfig:
     # True si la cámara vino pedida explícitamente (`--camara-rgb`), no de Config.ini/defecto:
     # una cámara explícita que contradice la del índice guardado es error.
     camara_rgb_explicita: bool = False
+    # JSON con `[params]` y `[advanced]` con los que se lanzo el run; lo rellena
+    # `organize.run_task` y lo guarda el manifiesto en `ejecuciones.params_json`.
+    params_run_json: str = ""
 
 
 @dataclass(frozen=True)
@@ -1273,6 +1276,7 @@ class TifRotatingConfig:
     rotate_180: bool
     rotate_90: bool
     rotate_minus_90: bool
+    forzar_giro: bool = False
 
 
 @dataclass(frozen=True)
@@ -1700,3 +1704,13 @@ def resolve_tif_rotation_intent(advanced):
     return limpio, ("Giro del TIFF: el front no manda __tif_rot_mode (build anterior "
                     "a v3.4.5); se ignoran sus flags de giro y se aplica el criterio "
                     "automático del backend.")
+
+
+_CLAVES_SECRETAS_PARAMS = ("token", "secret", "password", "passwd", "credencial", "api_key", "apikey")
+
+
+def enmascarar_params(d) -> dict:
+    """Copia de `d` apta para telemetria/manifiesto: claves con aspecto de secreto ->
+    "***" y sin valores binarios. Unica implementacion (app_webview y organize)."""
+    return {str(k): ("***" if any(x in str(k).lower() for x in _CLAVES_SECRETAS_PARAMS) else v)
+            for k, v in (d or {}).items() if not isinstance(v, (bytes, bytearray))}

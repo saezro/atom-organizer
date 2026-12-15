@@ -13,6 +13,7 @@ completa, que es lo que hace un journal clásico.
 from __future__ import annotations
 
 import datetime
+import json
 import logging
 import os
 import re
@@ -242,7 +243,11 @@ _SENTENCIAS_ESQUEMA = (
         -- Filas migradas: 'vuelo' (default), aunque fueran sin asignar.
         categoria TEXT NOT NULL DEFAULT 'vuelo',
         -- Motivo por el que va fuera de un vuelo (`indice.motivo_sin_ventana`); NULL en vuelo.
-        motivo_fuera TEXT
+        motivo_fuera TEXT,
+        -- Grados (horario: 90/270/180; 0 = sin giro) con los que el pipeline giro el
+        -- TIFF de esta imagen. NULL = nadie lo ha registrado. Informativo (va en
+        -- los avisos): quien evita el doble giro es la guarda w>h sobre la TIFF real.
+        giro_aplicado INTEGER
     )
     """,
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_clave ON imagenes(clave)",
@@ -258,7 +263,9 @@ _SENTENCIAS_ESQUEMA = (
         version_app TEXT NOT NULL DEFAULT '',
         n_nuevas INTEGER NOT NULL DEFAULT 0,
         n_saltadas INTEGER NOT NULL DEFAULT 0,
-        n_reintentadas INTEGER NOT NULL DEFAULT 0
+        n_reintentadas INTEGER NOT NULL DEFAULT 0,
+        -- JSON con `[params]` y `[advanced]` con los que se lanzo el run (diagnostico).
+        params_json TEXT
     )
     """,
     # Consenso de giro por vuelo (reparto de votos). Fuente de verdad del criterio:
@@ -499,6 +506,7 @@ class Manifiesto:
 
     def crear_esquema(self) -> None:
         conexion = self._conexion()
+        self._migrar_ejecuciones(conexion)
         if self._existe_tabla(conexion, "imagenes"):
             self._migrar_columnas(conexion)
             conexion.commit()
@@ -530,7 +538,8 @@ class Manifiesto:
                                   ("jpeg_sin_eoi", "INTEGER"),
                                   ("giro_voto", "INTEGER"),
                                   ("categoria", "TEXT NOT NULL DEFAULT 'vuelo'"),
-                                  ("motivo_fuera", "TEXT")):
+                                  ("motivo_fuera", "TEXT"),
+                                  ("giro_aplicado", "INTEGER")):
             if nombre not in existentes:
                 conexion.execute(f"ALTER TABLE imagenes ADD COLUMN {nombre} {definicion}")
                 if nombre == "categoria":
@@ -540,6 +549,14 @@ class Manifiesto:
                                      "clave TEXT PRIMARY KEY, valor TEXT NOT NULL)")
                     conexion.execute("INSERT OR REPLACE INTO ajustes (clave, valor) "
                                      f"VALUES ('{AJUSTE_CATEGORIA_MIGRADA}', '1')")
+
+    def _migrar_ejecuciones(self, conexion: sqlite3.Connection) -> None:
+        """Idempotente: añade `params_json` a `ejecuciones` de un manifiesto anterior."""
+        if not self._existe_tabla(conexion, "ejecuciones"):
+            return
+        columnas = {fila["name"] for fila in conexion.execute("PRAGMA table_info(ejecuciones)")}
+        if "params_json" not in columnas:
+            conexion.execute("ALTER TABLE ejecuciones ADD COLUMN params_json TEXT")
 
     def _recrear_con_clave(self, conexion: sqlite3.Connection) -> None:
         """Manifiesto anterior a la acumulación: `ruta_origen` era UNIQUE y no
@@ -1103,13 +1120,46 @@ class Manifiesto:
                 (angulo, version, pb, vuelo))
         return int(reabiertas)
 
-    def abrir_ejecucion(self, origen: str, version_app: str) -> int:
+    def abrir_ejecucion(self, origen: str, version_app: str, params: dict | None = None) -> int:
+        """`params` = `{"params": ..., "advanced": ...}` del run, guardado como JSON en
+        `params_json` (None = no se registra)."""
         conexion = self._conexion()
+        params_json = None
+        if params is not None:
+            params_json = json.dumps(params, ensure_ascii=False, default=str, indent=2)
         with conexion:
             cursor = conexion.execute(
-                "INSERT INTO ejecuciones (inicio, origen, version_app) VALUES (?, ?, ?)",
-                (datetime.datetime.now().isoformat(timespec="seconds"), origen or "", version_app or ""))
+                "INSERT INTO ejecuciones (inicio, origen, version_app, params_json) VALUES (?, ?, ?, ?)",
+                (datetime.datetime.now().isoformat(timespec="seconds"), origen or "", version_app or "",
+                 params_json))
         return int(cursor.lastrowid)
+
+    def registrar_giro_aplicado(self, ruta_tiff: str, grados: int) -> int:
+        """Anota los grados con los que se giro el TIFF `ruta_tiff` (= `ruta_salida_tiff`).
+        Devuelve cuantas filas casaron; 0 = el manifiesto no conoce ese TIFF (el
+        llamador debe avisarlo, no callarlo)."""
+        conexion = self._conexion()
+        if "giro_aplicado" not in self._columnas(conexion):
+            self._migrar_columnas(conexion)
+        with conexion:
+            cursor = conexion.execute(
+                "UPDATE imagenes SET giro_aplicado = ? WHERE ruta_salida_tiff = ?",
+                (int(grados), ruta_tiff))
+        return int(cursor.rowcount)
+
+    def giro_aplicado_de_tiff(self, ruta_tiff: str) -> tuple[bool, int | None]:
+        """`(conocido, grados)`: `conocido` False si ninguna fila tiene ese TIFF.
+        `grados` None = fila conocida sin giro registrado."""
+        conexion = self._conexion()
+        if "giro_aplicado" not in self._columnas(conexion):
+            self._migrar_columnas(conexion)
+            conexion.commit()
+        fila = conexion.execute(
+            "SELECT giro_aplicado FROM imagenes WHERE ruta_salida_tiff = ? LIMIT 1",
+            (ruta_tiff,)).fetchone()
+        if fila is None:
+            return False, None
+        return True, fila["giro_aplicado"]
 
     def cerrar_ejecucion(self, id_ejecucion: int, n_nuevas: int, n_saltadas: int,
                          n_reintentadas: int) -> None:

@@ -26,6 +26,7 @@ import MenuCuenta from './MenuCuenta.jsx'
 import './App.css'
 import { conPlazo } from './plazo'
 import useConfirmar from './trabajo/useConfirmar'
+import { decidirGiroTiff } from './trabajo/prevueloGiro'
 import { SPLIT_ADVANCED } from './schema'
 import { initialState, buildParams } from './TaskBlock'
 import ConfigRecortes, { parsePct } from './ConfigRecortes'
@@ -755,6 +756,13 @@ function AppInterna() {
         if (id !== preflightIdRef.current) return
         setPreflight((p) => (p ? { ...p, loading: false, info: { error: String(e) } } : p))
       }
+      return
+    }
+    if (task === 'tif_rotating') {
+      // Prevuelo: avisa de TIFF ya verticales y deja decidir (forzar_giro).
+      const decididos = await decidirGiroTiff(params, confirmar)
+      if (!decididos) return
+      startRun(task, decididos, advanced)
       return
     }
     startRun(task, params, advanced)

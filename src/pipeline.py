@@ -1004,6 +1004,61 @@ def _ruta_manifiesto_de(raiz: str) -> str:
     return os.path.join(raiz, NOMBRE_CARPETA_MANIFIESTO, NOMBRE_FICHERO_MANIFIESTO)
 
 
+def _manifiesto_local_hacia_arriba(ruta: str) -> str | None:
+    """Sube desde `ruta` hasta la raiz que tiene `.organizado/manifiesto.db` y
+    devuelve la ruta del manifiesto, o None (rutas `gs://` incluidas: SQLite no
+    vive en el bucket)."""
+    if almacen.es_uri_gcs(ruta):
+        return None
+    actual = os.path.abspath(ruta)
+    while True:
+        candidato = _ruta_manifiesto_de(actual)
+        if os.path.isfile(candidato):
+            return candidato
+        padre = os.path.dirname(actual)
+        if padre == actual:
+            return None
+        actual = padre
+
+
+class _ResultadoConversion(tuple):
+    """Par `(origen, tiff)` de `convert_dji_image_to_tif` + `giro_aplicado`: grados que
+    aplico el conversor Rust. Sigue desempaquetando como un par; quien PUBLICA el TIFF
+    (`apply`) lo anota en el manifiesto con la ruta final (la de staging no esta en el)."""
+    giro_aplicado: "int | None" = None
+
+    def __new__(cls, par, giro_aplicado=None):
+        obj = super().__new__(cls, par)
+        obj.giro_aplicado = giro_aplicado
+        return obj
+
+
+def giro_aplicado_de_tiff(ruta_tiff: str) -> tuple[bool, int | None]:
+    """`(conocido, grados)` registrados en el manifiesto para `ruta_tiff`.
+    `conocido` False = no hay manifiesto local o no tiene ese TIFF."""
+    ruta_db = _manifiesto_local_hacia_arriba(os.path.dirname(ruta_tiff))
+    if ruta_db is None:
+        return False, None
+    manifiesto = Manifiesto(ruta_db)
+    try:
+        return manifiesto.giro_aplicado_de_tiff(os.path.abspath(ruta_tiff))
+    finally:
+        manifiesto.cerrar()
+
+
+def registrar_giro_tiff(ruta_tiff: str, grados: int) -> bool:
+    """Anota en el manifiesto los grados aplicados al TIFF. False = no se pudo
+    anotar (sin manifiesto local o fila desconocida): el llamador avisa."""
+    ruta_db = _manifiesto_local_hacia_arriba(os.path.dirname(ruta_tiff))
+    if ruta_db is None:
+        return False
+    manifiesto = Manifiesto(ruta_db)
+    try:
+        return manifiesto.registrar_giro_aplicado(os.path.abspath(ruta_tiff), grados) > 0
+    finally:
+        manifiesto.cerrar()
+
+
 _LOCK_MANIFIESTO_GCS = threading.Lock()
 
 
@@ -1136,6 +1191,7 @@ class GenStructFolder:
         self.skipped_image_number = 0
         self.total_images_number = 0
         self.error_gen_struct_folder = 0
+        self.tiff_omitidos_giro = 0
         self.errors_type_gen_struct_folder = []
         # Avisos NO fatales (imágenes fuera de todo vuelo del estadillo -> SIN_ORDENAR).
         # Se cuentan aparte de los errores para que el run termine en ámbar, no en rojo.
@@ -1197,6 +1253,7 @@ class GenStructFolder:
         self.exif_management_obj.images_error_exif_data.clear()
         self.compress_image_obj.error_compress = 0
         self.compress_image_obj.images_error_compress.clear()
+        self.tiff_omitidos_giro = 0
         self.error_gen_struct_folder = 0
         self.errors_type_gen_struct_folder.clear()
 
@@ -1239,6 +1296,11 @@ class GenStructFolder:
             error = True
             summarize_dict["Error en gen_struct_folder"] = "Ha habido {0} errores en el procesado.".format(self.error_gen_struct_folder)
             summarize_dict["Errores"] = self.errors_type_gen_struct_folder
+
+        if self.tiff_omitidos_giro > 0:
+            summarize_dict["TIFF omitidas al girar"] = (
+                "{0} TIFF omitidas por estar ya giradas o ya verticales (no se han vuelto a girar)."
+                .format(self.tiff_omitidos_giro))
 
         if not error:
             summarize_dict["Sin Errores"] = "Sin errores durante el proceso"
@@ -2541,13 +2603,13 @@ class GenStructFolder:
         progress_bar.emit(p) # Por cada imagen que se va a procesar, se emite el procentaje de imágenes procesadas para mostrar en la barra de progreso.
         progress_callback.emit(".") # Por cada imagen que se va a procesar, se emite un "." a la ventana de log.
          
-    def iterate_folder_for_rotating_tiff(self, input_folder: str, rotate_angle: int, progress_callback, progress_bar, progress_summarize):
-        self.rotate_tiff_images(input_folder, rotate_angle, progress_callback, progress_bar, progress_summarize)
+    def iterate_folder_for_rotating_tiff(self, input_folder: str, rotate_angle: int, progress_callback, progress_bar, progress_summarize, forzar_giro: bool = False):
+        self.rotate_tiff_images(input_folder, rotate_angle, progress_callback, progress_bar, progress_summarize, forzar_giro)
         for dir in next(os.walk(input_folder))[1]:
             if not self.stop:
-                self.iterate_folder_for_rotating_tiff(os.path.join(input_folder,dir), rotate_angle, progress_callback, progress_bar, progress_summarize)
+                self.iterate_folder_for_rotating_tiff(os.path.join(input_folder,dir), rotate_angle, progress_callback, progress_bar, progress_summarize, forzar_giro)
 
-    def rotate_tiff_images(self, input_folder: str, rotate_angle: int, progress_callback, progress_bar, progress_summarize):
+    def rotate_tiff_images(self, input_folder: str, rotate_angle: int, progress_callback, progress_bar, progress_summarize, forzar_giro: bool = False):
         images = self.utils_obj.get_tiff_images_from_dir(input_folder)
        
         if(len(images) > 0):
@@ -2566,13 +2628,13 @@ class GenStructFolder:
                 progress_bar.emit(p) # Por cada imagen que se va a procesar, se emite el procentaje de imágenes procesadas para mostrar en la barra de progreso.
                 
                 if rotate_angle == 90:
-                    self.rotate_tiff_image(input_folder, image, Image.ROTATE_270, progress_callback, progress_bar, progress_summarize)
+                    self.rotate_tiff_image(input_folder, image, Image.ROTATE_270, progress_callback, progress_bar, progress_summarize, forzar_giro)
                 elif rotate_angle == -90:
-                    self.rotate_tiff_image(input_folder, image, Image.ROTATE_90, progress_callback, progress_bar, progress_summarize)
+                    self.rotate_tiff_image(input_folder, image, Image.ROTATE_90, progress_callback, progress_bar, progress_summarize, forzar_giro)
                 elif rotate_angle == 180:
-                    self.rotate_tiff_image(input_folder, image, Image.ROTATE_180, progress_callback, progress_bar, progress_summarize)
+                    self.rotate_tiff_image(input_folder, image, Image.ROTATE_180, progress_callback, progress_bar, progress_summarize, forzar_giro)
 
-    def rotate_tiff_image(self, input_folder: str, image_name: str, degrees: int, progress_callback, progress_bar, progress_summarize):
+    def rotate_tiff_image(self, input_folder: str, image_name: str, degrees: int, progress_callback, progress_bar, progress_summarize, forzar_giro: bool = False):
         image_full_path = os.path.join(input_folder,image_name)
         try:
             image_open = Image.open(image_full_path)
@@ -2596,9 +2658,47 @@ class GenStructFolder:
             self.error_gen_struct_folder += 1
             self.errors_type_gen_struct_folder.append(image_full_path)
             return
+        # Anti doble giro (PICON II PB1 V1: un TIFF salio girado dos veces). Manda la
+        # orientacion real: todos los modelos esperan la TIFF vertical, asi que un giro
+        # de 90/270 solo se aplica si es horizontal (w>h). Si ya es vertical se omite con
+        # aviso visible y contada. `giro_aplicado` del manifiesto es informativo (va en
+        # el aviso): NO bloquea girar una TIFF que sigue horizontal.
+        _motivo_omision = None
+        try:
+            _conocido, _giro_previo = giro_aplicado_de_tiff(image_full_path)
+        except Exception as e:
+            _conocido, _giro_previo = False, None
+            self.organizer_logger.logger.warning(f"No se pudo leer giro_aplicado de {image_full_path}: {e}")
+            progress_callback.emit(f"\nAVISO: no se pudo leer el giro registrado de {image_name}: {e}\n")
+        _era_vertical = image_open.size[1] > image_open.size[0]
+        if forzar_giro:
+            # Giro forzado: sin guarda de orientacion (90/270). Se anota cada vertical.
+            if degrees in (Image.ROTATE_90, Image.ROTATE_270) and _era_vertical:
+                self.organizer_logger.logger.warning(f"GIRO FORZADO sobre TIFF vertical ({image_open.size[0]}x{image_open.size[1]}): {image_full_path}")
+                progress_callback.emit(f"\nAVISO: {image_name}: era vertical ({image_open.size[0]}x{image_open.size[1]}), girada igualmente (giro forzado).\n")
+        elif degrees in (Image.ROTATE_90, Image.ROTATE_270) and _era_vertical:
+            _motivo_omision = f"ya vertical ({image_open.size[0]}x{image_open.size[1]})"
+            if _giro_previo not in (None, 0):
+                _motivo_omision += f", giro registrado en el manifiesto: {_giro_previo} grados"
+        if _motivo_omision:
+            image_open.close()
+            self.tiff_omitidos_giro += 1
+            self.organizer_logger.logger.warning(f"TIFF omitida, {_motivo_omision}: {image_full_path}")
+            progress_callback.emit(f"\nAVISO: {image_name}: {_motivo_omision}, omitida.\n")
+            return
         image_open = image_open.transpose(degrees)  # Se gira la imagen mediante transponse para mantener las resoluciones correctamente.
         image_open.save(os.path.join(input_folder, image_name), quality=96, subsampling = 0)  # quality/subsampling intactos: mandan sobre la imagen. optimize fuera, que solo cuesta tiempo (ver process_one_image).
         image_open.close()
+        _grados_manual = {Image.ROTATE_270: 90, Image.ROTATE_90: 270, Image.ROTATE_180: 180}.get(degrees)
+        if _grados_manual is not None:
+            if forzar_giro and _giro_previo not in (None, 0):
+                _grados_manual = (_giro_previo + _grados_manual) % 360  # acumulado
+            try:
+                if not registrar_giro_tiff(image_full_path, _grados_manual):
+                    progress_callback.emit(f"\nAVISO: {image_name} girada, pero el manifiesto no la conoce: giro no registrado.\n")
+            except Exception as e:
+                self.organizer_logger.logger.warning(f"No se pudo registrar el giro de {image_full_path}: {e}")
+                progress_callback.emit(f"\nAVISO: {image_name} girada, pero no se pudo registrar el giro: {e}\n")
 
 def apply_thermal_colormap(array: np.ndarray, temp_min: float, temp_max: float, colormap_name: str = "inferno") -> np.ndarray:
     """
@@ -3870,7 +3970,7 @@ class SplitImages:
                       auto_temp, up_threshold_temperature, low_threshold_temperature,
                       rotate_90: bool, rotate_minus_90: bool, auto_rotate: bool,
                       input_folder: str, progress_callback,
-                      generate_gray_scale_images: bool, generate_colormap_images: bool) -> None:
+                      generate_gray_scale_images: bool, generate_colormap_images: bool) -> int:
         """Conversión térmica de `convert_dji_image_to_tif` (fase `termica`): orden
         de pasos (umbrales solo si `not auto_temp` -> giro
         de `rotar_arrays_termicos` -> gris -> colormap -> TIFF float32), escritas por
@@ -3911,9 +4011,13 @@ class SplitImages:
                 gris_out, color_out, lut, calidad_jpeg_pil, calidad_jpeg_pil)
         except ValueError as e:
             raise ValueError("{0}: {1}".format(image_name, e)) from e
-        self.organizer_logger.logger.debug(
-            "[rust] termica {0}: {1}x{2}, min={3:.3f} max={4:.3f}".format(
-                image_name, stats.ancho_final, stats.alto_final, stats.min, stats.max))
+        # info (no debug): es el rastro para diagnosticar giros mal aplicados.
+        self.organizer_logger.logger.info(
+            "[rust] termica {0}: giro pedido={1} aplicado={2}, original {3}x{4} -> final {5}x{6}, "
+            "min={7:.3f} max={8:.3f}".format(
+                image_name, degree, degree, _ancho_t, _alto_t,
+                stats.ancho_final, stats.alto_final, stats.min, stats.max))
+        return degree
 
     def convert_dji_image_to_tif(self, input_folder: str, output_folder: str, image_name: str, exiftool_exe:str, dji_utility: str, progress_callback, progress_bar, emissivity: float = 0.9, humidity: float = 50.0, auto_temp = False, up_threshold_temperature = 20, low_threshold_temperature = 0, rotate_90: bool = False, rotate_minus_90: bool = False, auto_rotate: bool = False, just_atom_selection = False, generate_gray_scale_images: bool = False, generate_colormap_images: bool = False, defer_exif: bool = False):
         """
@@ -4233,7 +4337,7 @@ class SplitImages:
             # Normalización, giro, gris, colormap y TIFF float32 salen de
             # `atom_rs.termica_procesar`. Sin módulo válido -> RustNoDisponible
             # (nunca se cae en silencio a otra implementación).
-            self._termica_rust(
+            _grados_tiff = self._termica_rust(
                 data, size, image_name, disk_output_folder, auto_temp,
                 up_threshold_temperature, low_threshold_temperature,
                 rotate_90, rotate_minus_90, auto_rotate, input_folder, progress_callback,
@@ -4275,7 +4379,8 @@ class SplitImages:
                 # el camino 100% local. En local coincide byte a byte con lo que
                 # devolvía antes (`disk_input_folder`/`disk_output_folder` ==
                 # `input_folder`/`output_folder`).
-                return (almacen.unir(input_folder, image_name), tiff_path)
+                return _ResultadoConversion((almacen.unir(input_folder, image_name), tiff_path),
+                                            giro_aplicado=int(_grados_tiff or 0))
         finally:
             shutil.rmtree(raw_dir, ignore_errors=True)
             if staging_dir is not None:

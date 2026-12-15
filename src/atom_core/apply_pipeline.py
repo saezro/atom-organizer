@@ -135,7 +135,7 @@ class PresupuestoBytes:
 
 class _Tarea:
     __slots__ = ("fila", "es_termica", "n_entrada", "dir", "entrada_local", "n_salida",
-                 "cerrada", "t_choques")
+                 "cerrada", "t_choques", "giro")
 
     def __init__(self, fila: dict, es_termica: bool) -> None:
         self.fila = fila
@@ -146,6 +146,7 @@ class _Tarea:
         self.n_salida = 0
         self.cerrada = False
         self.t_choques = 0
+        self.giro = None  # grados aplicados por el conversor (solo térmica)
 
 
 class PipelineApply:
@@ -229,6 +230,8 @@ class PipelineApply:
                     fila["ruta_origen"], type(error).__name__, error))
             else:
                 self.manifiesto.marcar_hecha(fila["id"], verificacion)
+                if t.es_termica:  # TIFF ya subido: ruta final
+                    apply_mod._registrar_giro_aplicado(self.manifiesto, fila, t.giro, self.cb)
             with self._lock:
                 if error is not None:
                     self.resultado["fallido"] += 1
@@ -329,7 +332,7 @@ class PipelineApply:
         try:
             if t.es_termica:
                 diferido: dict = {}
-                self._convertir(
+                t.giro = self._convertir(
                     t.fila, self.cfg, self.split_images_obj, self._exiftool_exe,
                     self._dji_utility, self.cb, self.progress_bar, self._staging_raiz,
                     copiar_exif=self._pool_exif.copiar, staging_previo=t.dir,
@@ -526,6 +529,9 @@ class PipelineApply:
                    f"Ejemplo: {sin_procesar[0]['ruta_origen']}")
             cb.emit("ERROR: " + msg + "\n")
             raise RuntimeError(msg)
+        _mal = apply_mod._verificar_orientacion_tiff_seguro(m, cfg, cb, self.progress_summarize)
+        if _mal:  # solo con incidencia: el resultado limpio sigue siendo {hecho, fallido}
+            self.resultado["tiff_no_verticales"] = _mal
         return self.resultado
 
 
