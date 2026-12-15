@@ -716,3 +716,37 @@ def test_emitir_errores_fase_cierre_trunca_detalle_pero_lleva_total(tmp_path):
                             cierre=True, detalle_errores=[str(i) for i in range(25)],
                             detalle_avisos=[str(i) for i in range(12)])
     assert len(p["detalle_errores"]) == 10 and p["n_detalle_errores"] == 25 and p["n_detalle_avisos"] == 12
+
+
+def test_tiff_no_verticales_viaja_al_done_y_deja_warning(monkeypatch):
+    """El marcador de `apply._verificar_orientacion_tiff` llega al `done` como
+    `tiff_no_verticales` (rutas) y el run termina en 'warning', nunca en silencio."""
+    from atom_core.apply import STATS_TIFF_NO_VERT_PREFIX
+    rutas = ["/o/a.tiff (640x512)", "/o/b.tiff (640x512)"]
+    eventos = _run_con_acciones(monkeypatch, [
+        lambda pcb, pbar, psum: pcb.emit(STATS_TIFF_NO_VERT_PREFIX + json.dumps({"rutas": rutas})),
+    ])
+    done = _de_tipo(eventos, "done")[0]
+    assert done["tiff_no_verticales"] == rutas
+    assert done["status"] == "warning"
+    assert not any(STATS_TIFF_NO_VERT_PREFIX in str(p) for p in _de_tipo(eventos, "log"))
+
+
+def test_sin_tiff_no_verticales_el_done_lo_trae_vacio(monkeypatch):
+    eventos = _run_con_acciones(monkeypatch, [lambda pcb, pbar, psum: pcb.emit("hola")])
+    done = _de_tipo(eventos, "done")[0]
+    assert done["tiff_no_verticales"] == []
+    assert done["status"] == "ok"
+
+
+def test_girar_tiff_escribe_log_en_organizado_logs_de_input_folder_2(monkeypatch, tmp_path):
+    import external_tools
+    perfil = tmp_path / "perfil"
+    carpeta = tmp_path / "tiffs"
+    carpeta.mkdir()
+    monkeypatch.setattr(external_tools, "user_log_dir", lambda: str(perfil))
+    monkeypatch.setitem(organize._TASKS, "tif_rotating", ("correr", RenameImagesConfig))
+    monkeypatch.setattr(organize, "HeadlessHost", lambda: _HostFalso([]))
+    organize.run_task("tif_rotating", {"input_folder_2": str(carpeta)}, lambda k, p=None: None)
+    logs = list((carpeta / ".organizado" / "logs").glob("atom-organizer-run_*.log"))
+    assert len(logs) == 1 and "task=tif_rotating" in logs[0].read_text(encoding="utf-8")

@@ -61,7 +61,8 @@ import utils
 from atom_core import cancelacion
 from atom_core import revision_indice
 from atom_core import camara_rgb as camara_rgb_mod
-from atom_core.apply import STATS_APPLY_PREFIX, STATS_ERRORES_PREFIX, limpiar_parciales_huerfanos
+from atom_core.apply import (STATS_APPLY_PREFIX, STATS_ERRORES_PREFIX,
+                             STATS_TIFF_NO_VERT_PREFIX, limpiar_parciales_huerfanos)
 from atom_core.indice import STATS_INDICE_PREFIX
 from atom_core.progress_stats import StatsTracker
 from atom_core.medicion_recursos import MedidorRecursos
@@ -548,6 +549,10 @@ def run_task(
         # la de arriba, pero un fallo NO se calla: queda en el log del perfil.
         try:
             _destino_org = (params.get("destino") or params.get("output_folder") or "").strip()
+            # «Girar TIFF» no tiene destino: gira la carpeta `input_folder_2`, que es
+            # donde vive su `.organizado/manifiesto.db` (`giro_aplicado`).
+            if not _destino_org and task == "tif_rotating":
+                _destino_org = (params.get("input_folder_2") or "").strip()
             if _destino_org and not simulacion.activa():
                 _logs_org = os.path.join(_destino_org, ".organizado", "logs")
                 os.makedirs(_logs_org, exist_ok=True)
@@ -1045,6 +1050,7 @@ def run_task(
               "procesadas": 0, "origen": 0, "csvs": [],
               "detalle_errores": [], "detalle_avisos": [],
               "n_detalle_errores": 0, "n_detalle_avisos": 0,
+              "tiff_no_verticales": [],
               # Duración de CADA fase cerrada, en orden de ejecución
               # (`payload_done["fases"]`): a diferencia de `last` (solo la
               # última), el modal necesita el listado completo para destacar
@@ -1135,6 +1141,18 @@ def run_task(
             _t["origen"] += int(datos.get("n_total", 0) or 0)
             if datos.get("csv"):
                 _t["csvs"].append(datos["csv"])
+            return True
+
+        def _marcador_tiff_no_vert(text: str) -> bool:
+            """`STATS_TIFF_NO_VERTICALES` + json: rutas de TIFF no verticales. JSON
+            corrupto NO se ignora: queda como ERROR visible en el log."""
+            if not text.startswith(STATS_TIFF_NO_VERT_PREFIX):
+                return False
+            try:
+                rutas = json.loads(text[len(STATS_TIFF_NO_VERT_PREFIX):])["rutas"]
+                _t["tiff_no_verticales"].extend(str(r) for r in rutas)
+            except (ValueError, TypeError, KeyError):
+                emit("log", "ERROR: marcador de TIFF no verticales ilegible: " + text[:200])
             return True
 
         def _scan_errors(text: str) -> None:
@@ -1304,6 +1322,8 @@ def run_task(
             text = str(s)
             if _marcador_errores(text):
                 return
+            if _marcador_tiff_no_vert(text):
+                return
             if _emitir_marcador_stats(text, STATS_APPLY_PREFIX):
                 return
             # El pipeline original de Aerotools emite un "." por cada imagen como
@@ -1389,7 +1409,7 @@ def run_task(
             _t["total_errors"] = _sin_procesar
         if _t["total_errors"] > 0 or _sin_procesar > 0:
             _status = "errors"
-        elif _t["total_warnings"] > 0:
+        elif _t["total_warnings"] > 0 or _t["tiff_no_verticales"]:
             _status = "warning"
         else:
             _status = "ok"
@@ -1405,6 +1425,7 @@ def run_task(
             "detalle_avisos": _t["detalle_avisos"],
             "n_detalle_errores": _t["n_detalle_errores"],
             "n_detalle_avisos": _t["n_detalle_avisos"],
+            "tiff_no_verticales": list(_t["tiff_no_verticales"]),
             "elapsed": elapsed,
             "last": last,
             # Duración de CADA fase, en orden de ejecución -- el modal

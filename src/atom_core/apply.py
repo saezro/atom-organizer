@@ -69,6 +69,9 @@ STATS_APPLY_PREFIX = "---> STATS_APPLY: "
 #: principal del estado rojo de la fase. Campos: fase, n_fallos, n_total,
 #: n_hechas, rutas (hasta `MAX_RUTAS_MARCADOR`), rutas_truncadas, csv.
 STATS_ERRORES_PREFIX = "---> STATS_ERRORES: "
+# Marcador (canal de log) con las TIFF que no quedaron verticales: JSON {"rutas": [...]}.
+# `organize.run_task` lo intercepta y lo lleva al `done` como `tiff_no_verticales`.
+STATS_TIFF_NO_VERT_PREFIX = "---> STATS_TIFF_NO_VERTICALES: "
 MAX_RUTAS_MARCADOR = 200
 NOMBRE_CARPETA_LOGS_APPLY = "LOGS"
 
@@ -1667,6 +1670,7 @@ def _verificar_orientacion_tiff(manifiesto, cfg, progress_callback, progress_sum
         progress_summarize.emit(
             f"INCIDENCIA: {len(mal)} TIFF no verticales"
             + ("" if todas else " (giro 90/270)") + " (ver log).")
+        progress_callback.emit(STATS_TIFF_NO_VERT_PREFIX + json.dumps({"rutas": mal}))
     if omitidas:
         progress_callback.emit(
             f"\nAVISO: {omitidas} TIFF no se pudieron verificar (en gs:// o no presentes en disco local).\n")

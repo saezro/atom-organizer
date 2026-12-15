@@ -680,6 +680,7 @@ function AppInterna() {
                   detalle_avisos: info.detalle_avisos || [],
                   n_detalle_errores: info.n_detalle_errores,
                   n_detalle_avisos: info.n_detalle_avisos,
+                  tiff_no_verticales: info.tiff_no_verticales || [],
                   elapsed: info.elapsed,
                 }
               : { ok: true }

@@ -21,3 +21,10 @@ export function textoTerminadoConProblemas(finished) {
   const n = finished.errors || 0
   return `✗ Terminado con ${n} ${plural(n, 'fallo', 'fallos')}${cola(finished.detalle_errores, finished.n_detalle_errores)}`
 }
+
+// Incidencia `tiff_no_verticales` del apply: TIFF que no quedaron en vertical.
+export function textoTiffNoVerticales(rutas) {
+  const n = Array.isArray(rutas) ? rutas.length : 0
+  if (!n) return ''
+  return `${n} TIFF no quedaron en vertical`
+}

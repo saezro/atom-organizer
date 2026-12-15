@@ -241,4 +241,20 @@ describe('ProgressModal — fallos por fase', () => {
     expect(container.querySelector('.pm-status.warn')).not.toBeNull()
     expect(container.textContent).not.toMatch(/SIN_ORDENAR/)
   })
+
+  it('tiff_no_verticales: mensaje con el nº y lista desplegable de rutas', () => {
+    const { container } = renderModal({
+      finished: { ok: true, warn: true, kind: 'warning', warnings: 0, elapsed: 5,
+        tiff_no_verticales: ['/o/a.tiff (640x512)', '/o/b.tiff (640x512)'] },
+    })
+    expect(screen.getByText(/2 TIFF no quedaron en vertical/)).toBeTruthy()
+    const det = container.querySelector('details.pm-tiff-no-verticales')
+    expect(det).not.toBeNull()
+    expect(det.textContent).toMatch(/b\.tiff/)
+  })
+
+  it('sin tiff_no_verticales no pinta el bloque', () => {
+    const { container } = renderModal({ finished: { ok: true, elapsed: 5, tiff_no_verticales: [] } })
+    expect(container.querySelector('.pm-tiff-no-verticales')).toBeNull()
+  })
 })

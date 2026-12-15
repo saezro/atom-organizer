@@ -79,7 +79,7 @@ class _PipelineDePrueba:
         tiff_path = os.path.join(output_folder, os.path.splitext(image_name)[0] + ".tiff")
         # Como el conversor Rust: gira en el mismo paso en que escribe.
         giro = kwargs.get("rotate_90") or kwargs.get("rotate_minus_90")
-        PILImage.new("F", (2, 4) if giro else (4, 2)).save(tiff_path, format="TIFF")
+        PILImage.new("F", (2, 4)).save(tiff_path, format="TIFF")  # vertical: lo horizontal lo marca la verificación del apply
         return (ruta_origen, tiff_path)
 
     def copiar_exif(self, src, dst):
@@ -683,3 +683,33 @@ def test_verificacion_que_falla_no_rompe_la_fase(tmp_path, monkeypatch):
     assert apply._verificar_orientacion_tiff_seguro(manifiesto, _cfg(), cb, _SignalFalsa()) == []
     assert any("no se pudo verificar orientación: boom" in str(m) for m in cb.mensajes)
     manifiesto.cerrar()
+
+
+def test_verificar_orientacion_emite_marcador_con_las_rutas(tmp_path):
+    import json
+    from PIL import Image
+    from atom_core import apply as apply_mod
+
+    class _Sink:
+        def __init__(self):
+            self.v = []
+
+        def emit(self, x):
+            self.v.append(x)
+
+    ruta = tmp_path / "h.tiff"
+    Image.new("L", (640, 512)).save(ruta)
+
+    class _M:
+        def todas(self):
+            return [{"tipo": "TERMICA", "estado": "hecho", "angulo_giro": 0,
+                     "ruta_salida_tiff": str(ruta), "ruta_origen": str(ruta)}]
+
+    class _Cfg:
+        orientacion = ""
+        input_folder = None
+    cb, summ = _Sink(), _Sink()
+    mal = apply_mod._verificar_orientacion_tiff(_M(), _Cfg(), cb, summ)
+    marcadores = [x for x in cb.v if x.startswith(apply_mod.STATS_TIFF_NO_VERT_PREFIX)]
+    assert len(mal) == 1 and len(marcadores) == 1
+    assert json.loads(marcadores[0][len(apply_mod.STATS_TIFF_NO_VERT_PREFIX):])["rutas"] == mal
